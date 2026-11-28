@@ -11,7 +11,7 @@ from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
 from docling_core.types.doc import ProvenanceItem
-from docling_core.types.doc.items.text import TextItem
+from docling_core.types.doc.items.text import ListItem, TextItem
 from docling_core.types.doc.labels import DocItemLabel
 from oqm_verifier.ingest.ingestion_settings import PARSER_SETTINGS
 from oqm_verifier.ingest.formula_crop import GeometryAwareFormulaEnrichment
@@ -131,6 +131,26 @@ def restore_formula_items(extracted: ExtractedPDF) -> ExtractedPDF:
     return replace(extracted, items=tuple(restored_items))
 
 
+def _text_with_source_offsets(item: TextItem) -> str:
+    """Keep a list marker when Docling's spans still index the original text."""
+    if not isinstance(item, ListItem) or not item.marker:
+        return item.text
+
+    # Docling can strip the marker from text while leaving orig and prov intact.
+    suffix = item.orig.removeprefix(item.marker)
+    if suffix == item.orig or suffix == suffix.lstrip() or suffix.lstrip() != item.text:
+        return item.text
+    spans = [entry.charspan for entry in item.prov]
+    prefix_end = len(item.orig) - len(item.text)
+    if (
+        all(0 <= start < end <= len(item.orig) for start, end in spans)
+        and any(start == 0 and end >= prefix_end for start, end in spans)
+        and any(end == len(item.orig) for _, end in spans)
+    ):
+        return item.orig
+    return item.text
+
+
 def extract_pdf(
     converter: DocumentConverter, path: Path, page_number: int | None = None
 ) -> ExtractedPDF:
@@ -165,7 +185,7 @@ def extract_pdf(
             item_ref=item.self_ref,
             source_ordinal=ordinal,
             kind=item.label,
-            text=item.text,
+            text=_text_with_source_offsets(item),
             section_heading=current_heading,
             provenance=tuple(item.prov),
             section_ref=current_section_ref,
