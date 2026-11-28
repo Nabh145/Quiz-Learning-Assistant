@@ -1,0 +1,472 @@
+"""Retrieve semantic passages and provenance-preserving sibling context."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from functools import lru_cache
+import hashlib
+import math
+from typing import Literal, Sequence
+from uuid import UUID
+
+import spacy
+from spacy.util import compile_infix_regex, compile_suffix_regex
+from sqlalchemy import and_, or_, select
+
+from oqm_verifier.paths import PROJECT_DIR
+from oqm_verifier.storage.database import Database
+from oqm_verifier.storage.db_models import (
+    Chunk,
+    ChunkSourceSpan,
+    Document,
+    DocumentVersion,
+    Formula,
+    FormulaSourceSpan,
+)
+from oqm_verifier.ingest.ingestion import BgeEmbedder
+from oqm_verifier.ingest.ingestion_settings import EMBEDDING_MODEL_SETTINGS
+from oqm_verifier.rag.rag_settings import RAG_SETTINGS
+
+
+_SENTENCE_ENDINGS = (".", "!", "?", "।", "॥")
+_SENTENCE_NLP = spacy.blank("xx")
+# Split Hindi stops even when there is no space between sentences.
+_SENTENCE_NLP.tokenizer.infix_finditer = compile_infix_regex(
+    (*_SENTENCE_NLP.Defaults.infixes, r"[।॥]")
+).finditer
+_SENTENCE_NLP.tokenizer.suffix_search = compile_suffix_regex(
+    (*_SENTENCE_NLP.Defaults.suffixes, r"[।॥]")
+).search
+_SENTENCE_NLP.add_pipe("sentencizer", config={"punct_chars": list(_SENTENCE_ENDINGS)})
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceContext:
+    """A retrieved passage or neighboring excerpt with PDF provenance."""
+
+    evidence_id: str
+    chunk_id: UUID | None
+    chunk_ordinal: int | None
+    formula_id: UUID | None
+    document_version_id: UUID
+    source_sha256: str
+    document_name: str
+    document_title: str | None
+    section_heading: str | None
+    page_numbers: tuple[int, ...]
+    item_refs: tuple[str, ...]
+    source_ordinals: tuple[int, ...]
+    text: str
+    source_spans: tuple[ChunkSourceSpan | FormulaSourceSpan, ...]
+    context_type: Literal["semantic", "sibling", "formula"]
+    cosine_distance: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceVersion:
+    """Database metadata for one active, ready version in the source corpus."""
+
+    document_name: str
+    source_sha256: str
+    document_version_id: UUID
+    title: str | None
+
+
+def _source_truth_hashes() -> list[bytes]:
+    source_directory = PROJECT_DIR / "source_truth"
+    if not source_directory.is_dir():
+        raise FileNotFoundError(f"Source PDF directory does not exist: {source_directory}")
+
+    hashes: list[bytes] = []
+    seen: set[bytes] = set()
+    pdf_paths = sorted(
+        (
+            path
+            for path in source_directory.iterdir()
+            if path.is_file() and path.suffix.lower() == ".pdf"
+        ),
+        key=lambda path: path.name.casefold(),
+    )
+    for pdf_path in pdf_paths:
+        with pdf_path.open("rb") as pdf_file:
+            source_hash = hashlib.file_digest(pdf_file, "sha256").digest()
+        if source_hash not in seen:
+            seen.add(source_hash)
+            hashes.append(source_hash)
+    return hashes
+
+
+def _active_ready_versions(database: Database) -> list[_SourceVersion]:
+    source_hashes = _source_truth_hashes()
+    if not source_hashes:
+        return []
+
+    with database.session() as session:
+        rows = session.execute(
+            select(
+                Document.document_name,
+                Document.source_sha256,
+                DocumentVersion.document_version_id,
+                DocumentVersion.title,
+            )
+            .join(
+                DocumentVersion,
+                DocumentVersion.source_sha256 == Document.source_sha256,
+            )
+            .where(
+                Document.source_sha256.in_(source_hashes),
+                DocumentVersion.status == "READY",
+                DocumentVersion.is_active.is_(True),
+            )
+        ).all()
+        return [
+            _SourceVersion(
+                document_name=document_name,
+                source_sha256=source_sha256.hex(),
+                document_version_id=version_id,
+                title=title,
+            )
+            for document_name, source_sha256, version_id, title in rows
+        ]
+
+
+@lru_cache(maxsize=2)
+def _embedder(revision: str) -> BgeEmbedder:
+    return BgeEmbedder(revision)
+
+
+def _clip_source_spans(
+    spans: Sequence[ChunkSourceSpan], start: int, end: int
+) -> tuple[ChunkSourceSpan, ...]:
+    """Map a chunk-text excerpt back to clipped original item/page spans."""
+    clipped: list[ChunkSourceSpan] = []
+    for span in spans:
+        span_start = span["chunk_start"]
+        span_end = span["chunk_end"]
+        excerpt_start = max(span_start, start)
+        excerpt_end = min(span_end, end)
+        if excerpt_start >= excerpt_end:
+            continue
+        mapped = dict(span)
+        item_offset = excerpt_start - span_start
+        mapped["item_start"] = span["item_start"] + item_offset
+        mapped["item_end"] = mapped["item_start"] + (excerpt_end - excerpt_start)
+        mapped["chunk_start"] = excerpt_start - start
+        mapped["chunk_end"] = excerpt_end - start
+        clipped.append(mapped)  # type: ignore[arg-type]
+    return tuple(clipped)
+
+
+def _pages_from_spans(
+    spans: Sequence[ChunkSourceSpan | FormulaSourceSpan],
+) -> tuple[int, ...]:
+    return tuple(sorted({
+        span["page"]
+        for span in spans
+        if isinstance(span.get("page"), int) and span["page"] > 0
+    }))
+
+
+def _excerpt_bounds(
+    tokenizer, text: str, side: Literal["preceding", "following"]
+) -> tuple[int, int]:
+    """Take contiguous sentences from the nearest edge within the token limit."""
+    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    offsets = encoded.get("offset_mapping")
+    if not offsets:
+        return (0, 0)
+    fraction = RAG_SETTINGS.sibling_context_fraction
+    if not 0 < fraction <= 1:
+        raise ValueError("Sibling context fraction must be greater than 0 and at most 1.")
+    target_tokens = max(1, math.ceil(len(offsets) * fraction))
+    # Tokenizer offsets are (start_character, end_character) pairs.
+    window_start = offsets[-target_tokens][0] if side == "preceding" else 0
+    window_end = offsets[target_tokens - 1][1] if side == "following" else len(text)
+
+    sentences = list(_SENTENCE_NLP(text).sents)
+    if side == "preceding":
+        sentences.reverse()
+
+    excerpt_start, excerpt_end = 0, 0
+    for sentence in sentences:
+        raw_text = sentence.text
+        sentence_start = sentence.start_char + len(raw_text) - len(raw_text.lstrip())
+        sentence_end = sentence.start_char + len(raw_text.rstrip())
+        if sentence_start >= sentence_end:
+            continue
+        if sentence_start < window_start or sentence_end > window_end:
+            break
+        # The chunk tokenizer can leave a trailing fragment at the stored edge.
+        if not raw_text.rstrip(" \t\r\n\"'”’»)]}").endswith(_SENTENCE_ENDINGS):
+            break
+        if excerpt_start == excerpt_end:
+            excerpt_start, excerpt_end = sentence_start, sentence_end
+        elif side == "preceding":
+            excerpt_start = sentence_start
+        else:
+            excerpt_end = sentence_end
+    return excerpt_start, excerpt_end
+
+
+def _remove_edge_overlap(
+    excerpt: str,
+    side: Literal["preceding", "following"],
+    semantic_texts: Sequence[str],
+) -> str:
+    """Drop exact source overlap already present in a full semantic hit."""
+    duplicate_length = 0
+    for semantic_text in semantic_texts:
+        maximum = min(len(excerpt), len(semantic_text))
+        for overlap_length in range(maximum, 0, -1):
+            if side == "preceding":
+                matches = excerpt.endswith(semantic_text[:overlap_length])
+            else:
+                matches = excerpt.startswith(semantic_text[-overlap_length:])
+            if matches:
+                duplicate_length = max(duplicate_length, overlap_length)
+                break
+    if not duplicate_length:
+        return excerpt
+    if side == "preceding":
+        return excerpt[:-duplicate_length]
+    return excerpt[duplicate_length:]
+
+
+def retrieve_context(
+    database: Database,
+    question: str,
+    *,
+    limit: int = RAG_SETTINGS.retrieval_limit,
+) -> list[EvidenceContext]:
+    """Retrieve from active READY versions represented in source_truth."""
+    question = question.strip()
+    if not question:
+        raise ValueError("Question must not be empty.")
+    if limit < 1:
+        raise ValueError("Retrieval limit must be at least 1.")
+
+    source_versions = _active_ready_versions(database)
+    if not source_versions:
+        return []
+    versions_by_id = {
+        source_version.document_version_id: source_version
+        for source_version in source_versions
+    }
+    version_ids = list(versions_by_id)
+    revision = str(EMBEDDING_MODEL_SETTINGS["revision"])
+    query_vector = _embedder(revision).embed_passage(question)
+    if len(query_vector) != int(EMBEDDING_MODEL_SETTINGS["dimensions"]):
+        raise RuntimeError("The query embedding dimension does not match the stored vectors.")
+
+    distance = Chunk.embedding.cosine_distance(query_vector).label("cosine_distance")
+    statement = (
+        select(Chunk, distance)
+        .where(Chunk.document_version_id.in_(version_ids))
+        .where(Chunk.chunk_kind == "searchable")
+        .order_by(distance, Chunk.ordinal)
+        .limit(limit)
+    )
+
+    with database.session() as session:
+        rows = session.execute(statement).all()
+        top_chunk_ids = {chunk.chunk_id for chunk, _ in rows}
+        top_texts = [chunk.chunk_text for chunk, _ in rows]
+
+        # A parent identifies one section's children. Resolve only those exact
+        # version/parent groups so expansion cannot cross documents or sections.
+        parent_groups = {
+            (chunk.document_version_id, chunk.parent_chunk_id)
+            for chunk, _ in rows
+            if chunk.parent_chunk_id is not None
+        }
+        siblings = []
+        if parent_groups:
+            group_filter = or_(*[
+                and_(
+                    Chunk.document_version_id == version_id,
+                    Chunk.parent_chunk_id == parent_id,
+                )
+                for version_id, parent_id in parent_groups
+            ])
+            siblings = session.scalars(
+                select(Chunk)
+                .where(group_filter)
+                .where(Chunk.chunk_kind == "searchable")
+                .order_by(Chunk.document_version_id, Chunk.parent_chunk_id, Chunk.ordinal)
+            ).all()
+
+    semantic_evidence: list[EvidenceContext] = []
+    for rank, (chunk, cosine_distance) in enumerate(rows, start=1):
+        source_version = versions_by_id[chunk.document_version_id]
+        spans = tuple(chunk.source_spans or [])
+        semantic_evidence.append(EvidenceContext(
+            evidence_id=f"E{rank}",
+            chunk_id=chunk.chunk_id,
+            chunk_ordinal=chunk.ordinal,
+            formula_id=None,
+            document_version_id=source_version.document_version_id,
+            source_sha256=source_version.source_sha256,
+            document_name=source_version.document_name,
+            document_title=source_version.title,
+            section_heading=chunk.section_heading,
+            page_numbers=_pages_from_spans(spans),
+            item_refs=tuple(dict.fromkeys(
+                span["item_ref"] for span in spans if span.get("item_ref")
+            )),
+            source_ordinals=tuple(sorted({
+                span["source_ordinal"]
+                for span in spans
+                if isinstance(span.get("source_ordinal"), int)
+            })),
+            text=chunk.chunk_text,
+            source_spans=spans,
+            context_type="semantic",
+            cosine_distance=float(cosine_distance),
+        ))
+
+    # Group chunks by version and parent so neighbor lookup stays within one section.
+    groups: dict[tuple[UUID, UUID], list[Chunk]] = {}
+    for sibling in siblings:
+        if sibling.parent_chunk_id is not None:
+            groups.setdefault(
+                (sibling.document_version_id, sibling.parent_chunk_id), []
+            ).append(sibling)
+
+    # Keep one excerpt per neighbor chunk even if multiple top hits share it.
+    # The first hit seen decides which side's excerpt is kept.
+    neighbors: dict[UUID, tuple[Chunk, _SourceVersion, Literal["preceding", "following"]]] = {}
+    for hit, _ in rows:
+        if hit.parent_chunk_id is None:
+            continue
+        source_version = versions_by_id[hit.document_version_id]
+        group = groups.get((source_version.document_version_id, hit.parent_chunk_id), [])
+        position = next(
+            (index for index, item in enumerate(group) if item.chunk_id == hit.chunk_id),
+            None,
+        )
+        if position is None:
+            continue
+        if position > 0:
+            neighbor = group[position - 1]
+            if neighbor.chunk_id not in top_chunk_ids:
+                neighbors.setdefault(
+                    neighbor.chunk_id,
+                    (neighbor, source_version, "preceding"),
+                )
+        if position + 1 < len(group):
+            neighbor = group[position + 1]
+            if neighbor.chunk_id not in top_chunk_ids:
+                neighbors.setdefault(
+                    neighbor.chunk_id,
+                    (neighbor, source_version, "following"),
+                )
+
+    sibling_evidence: list[EvidenceContext] = []
+    tokenizer = _embedder(revision).tokenizer
+    for sibling, source_version, side in neighbors.values():
+        start, end = _excerpt_bounds(tokenizer, sibling.chunk_text, side)
+        excerpt = sibling.chunk_text[start:end]
+        excerpt = _remove_edge_overlap(excerpt, side, top_texts)
+        if not excerpt.strip():
+            continue
+        # If overlap was removed, adjust the chunk-local excerpt boundary too.
+        if side == "preceding":
+            end = start + len(excerpt)
+        else:
+            start = end - len(excerpt)
+        spans = _clip_source_spans(sibling.source_spans or [], start, end)
+        sibling_evidence.append(EvidenceContext(
+            evidence_id="",
+            chunk_id=sibling.chunk_id,
+            chunk_ordinal=sibling.ordinal,
+            formula_id=None,
+            document_version_id=source_version.document_version_id,
+            source_sha256=source_version.source_sha256,
+            document_name=source_version.document_name,
+            document_title=source_version.title,
+            section_heading=sibling.section_heading,
+            page_numbers=_pages_from_spans(spans),
+            item_refs=tuple(dict.fromkeys(
+                span["item_ref"] for span in spans if span.get("item_ref")
+            )),
+            source_ordinals=tuple(sorted({
+                span["source_ordinal"]
+                for span in spans
+                if isinstance(span.get("source_ordinal"), int)
+            })),
+            text=excerpt,
+            source_spans=spans,
+            context_type="sibling",
+            cosine_distance=None,
+        ))
+
+    sibling_evidence.sort(
+        key=lambda item: (
+            item.source_sha256,
+            item.document_version_id.hex,
+            item.chunk_ordinal,
+        )
+    )
+    sibling_evidence = [
+        replace(item, evidence_id=f"E{len(semantic_evidence) + index}")
+        for index, item in enumerate(sibling_evidence, start=1)
+    ]
+
+    # Formula rows remain indivisible evidence. Their optional chunk link is
+    # the ingestion-time association to a hit or eligible neighbor, even when
+    # that neighbor contributes no text excerpt.
+    context_chunk_ids = top_chunk_ids | set(neighbors)
+    formula_evidence: list[EvidenceContext] = []
+    if context_chunk_ids:
+        with database.session() as session:
+            formula_rows = session.execute(
+                select(Formula)
+                .where(Formula.chunk_id.in_(context_chunk_ids))
+            ).all()
+        seen_formula_ids: set[UUID] = set()
+        for (formula,) in formula_rows:
+            if formula.formula_id in seen_formula_ids:
+                continue
+            seen_formula_ids.add(formula.formula_id)
+            source_version = versions_by_id[formula.document_version_id]
+            spans = tuple(formula.source_spans or [])
+            formula_text = (
+                f"Reviewed formula (LaTeX): {formula.reviewed_latex}"
+                if formula.reviewed_latex
+                else f"Formula (LaTeX): {formula.raw_latex}"
+            )
+            formula_evidence.append(EvidenceContext(
+                evidence_id="",
+                chunk_id=formula.chunk_id,
+                chunk_ordinal=None,
+                formula_id=formula.formula_id,
+                document_version_id=source_version.document_version_id,
+                source_sha256=source_version.source_sha256,
+                document_name=source_version.document_name,
+                document_title=source_version.title,
+                section_heading=formula.section_heading,
+                page_numbers=_pages_from_spans(spans),
+                item_refs=(formula.source_item_ref,),
+                source_ordinals=(formula.source_ordinal,),
+                text=formula_text,
+                source_spans=spans,
+                context_type="formula",
+                cosine_distance=None,
+            ))
+
+    formula_evidence.sort(
+        key=lambda item: (
+            item.source_sha256,
+            item.document_version_id.hex,
+            item.page_numbers,
+            item.formula_id.hex if item.formula_id else "",
+        )
+    )
+    formula_evidence = [
+        replace(
+            item,
+            evidence_id=f"E{len(semantic_evidence) + len(sibling_evidence) + index}",
+        )
+        for index, item in enumerate(formula_evidence, start=1)
+    ]
+    return [*semantic_evidence, *sibling_evidence, *formula_evidence]

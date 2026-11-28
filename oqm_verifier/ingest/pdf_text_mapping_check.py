@@ -1,0 +1,261 @@
+"""Find conflicts between PDF font glyph names and their ToUnicode mappings."""
+
+import argparse
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+from typing import Literal, TypeAlias
+import unicodedata
+from importlib.metadata import version
+
+import pymupdf
+
+
+ConflictKey: TypeAlias = tuple[int, int, str, str]
+TABLE_HEADER_PADDING_PT = 22.0
+
+
+@dataclass(frozen=True)
+class MappingConflict:
+    page: int
+    font: str
+    code: int
+    glyph_name: str
+    expected: str
+    mapped: str
+
+
+@dataclass(frozen=True)
+class PdfVisualRegion:
+    """A non-text PDF element found by the no-model PyMuPDF scan."""
+
+    source_item_ref: str
+    element_kind: Literal["table", "image"]
+    page: int
+    bbox: tuple[float, float, float, float]
+    page_height: float
+    detector: str
+
+
+@dataclass(frozen=True)
+class PdfTextSpan:
+    """One PyMuPDF text span and its top-left-origin page geometry."""
+
+    source_ref: str
+    page: int
+    bbox: tuple[float, float, float, float]
+    text: str
+
+
+@dataclass
+class PdfScanResult:
+    """Geometry and font findings gathered in one PyMuPDF page pass."""
+
+    mapping_conflicts: list[MappingConflict]
+    visual_regions: list[PdfVisualRegion]
+    text_spans: list[PdfTextSpan]
+    formula_crop_warnings: list[str] = field(default_factory=list)
+
+
+def _encoding_differences(font_object_text: str) -> dict[int, str]:
+    # Capture the PDF font's Differences array, which assigns character codes to glyph names.
+    match = re.search(r"/Differences\s*\[([^]]*)\]", font_object_text, flags=re.DOTALL)
+    if not match:
+        return {}
+
+    result: dict[int, str] = {}
+    current_code: int | None = None
+    tokens = re.findall(r"/[^\s\[\]]+|-?\d+", match.group(1))
+    for token in tokens:
+        if token.startswith("/"):
+            if current_code is not None:
+                result[current_code] = token[1:]
+                current_code += 1
+        else:
+            current_code = int(token)
+    return result
+
+
+def _to_unicode_map(cmap: bytes | None) -> dict[int, str]:
+    if not cmap:
+        return {}
+    source = cmap.decode("latin-1", errors="replace")
+    result: dict[int, str] = {}
+
+    for block in re.findall(r"\d+\s+beginbfchar(.*?)endbfchar", source, re.DOTALL):
+        for code_hex, unicode_hex in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            result[int(code_hex, 16)] = bytes.fromhex(unicode_hex).decode("utf-16-be", errors="replace")
+
+    for block in re.findall(r"\d+\s+beginbfrange(.*?)endbfrange", source, re.DOTALL):
+        for start_hex, end_hex, destination_hex in re.findall(
+            r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block
+        ):
+            start, end, destination = (
+                int(start_hex, 16), int(end_hex, 16), int(destination_hex, 16)
+            )
+            width = len(destination_hex)
+            for offset, code in enumerate(range(start, end + 1)):
+                unicode_hex = f"{destination + offset:0{width}X}"
+                result[code] = bytes.fromhex(unicode_hex).decode("utf-16-be", errors="replace")
+    return result
+
+
+def _glyph_name_unicode(name: str) -> str | None:
+    """Resolve known Greek and mathematical glyph names without guessing."""
+    name = name.split(".", 1)[0]
+    named_symbols = {
+        "approxequal": "≈",
+        "element": "∈",
+        "latticetop": "⊤",
+        "minus": "−",
+        "parenleftbig": "(",
+        "parenrightbig": ")",
+        "prime": "′",
+        "productdisplay": "∏",
+        "proportional": "∝",
+        "similar": "∼",
+        "star": "*",
+        "summationdisplay": "∑",
+        "summationtext": "∑",
+    }
+    if name in named_symbols:
+        return named_symbols[name]
+
+    greek_names = {
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+        "iota", "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi", "rho",
+        "sigma", "tau", "upsilon", "phi", "chi", "psi", "omega",
+    }
+    lower_name = name.lower()
+    if lower_name in greek_names:
+        prefix = "GREEK CAPITAL LETTER" if name[0].isupper() else "GREEK SMALL LETTER"
+        try:
+            return unicodedata.lookup(f"{prefix} {lower_name.upper()}")
+        except KeyError:
+            return None
+    if len(name) == 1 and name.isascii():
+        return name
+    return None
+
+
+def scan_pdf(pdf_path: Path) -> PdfScanResult:
+    """Scan font mappings, visual regions, and text spans in one PDF pass."""
+    document = pymupdf.open(pdf_path)
+    conflicts: list[MappingConflict] = []
+    regions: list[PdfVisualRegion] = []
+    text_spans: list[PdfTextSpan] = []
+    seen: set[ConflictKey] = set()
+    try:
+        for page_index in range(document.page_count):
+            page = document[page_index]
+            # Preserve line/span boxes so formula crops can avoid nearby prose.
+            text_dict = page.get_text("dict")
+            for block_index, block in enumerate(text_dict.get("blocks", [])):
+                for line_index, line in enumerate(block.get("lines", [])):
+                    for span_index, span in enumerate(line.get("spans", [])):
+                        span_text = str(span.get("text", "")).strip()
+                        bbox_values = span.get("bbox")
+                        if not span_text or bbox_values is None:
+                            continue
+                        # PyMuPDF span bbox coordinates are x0, y0, x1, y1 (top-left origin).
+                        x0, y0, x1, y1 = (float(value) for value in bbox_values)
+                        text_spans.append(PdfTextSpan(
+                            source_ref=(
+                                f"pymupdf:page:{page_index + 1}:"
+                                f"block:{block_index}:line:{line_index}:span:{span_index}"
+                            ),
+                            page=page_index + 1,
+                            bbox=(x0, y0, x1, y1),
+                            text=span_text,
+                        ))
+            for font_info in page.get_fonts(full=True):
+                # font_xref locates the PDF font object; basefont is its reportable font name.
+                font_xref, _, _, basefont, _, _, _ = font_info
+                font_object_text = document.xref_object(font_xref)
+                differences = _encoding_differences(font_object_text)
+                if not differences:
+                    continue
+
+                _, to_unicode_ref = document.xref_get_key(font_xref, "ToUnicode")
+                match = re.match(r"(\d+)\s+\d+\s+R", to_unicode_ref or "")
+                cmap = document.xref_stream(int(match.group(1))) if match else None
+                unicode_map = _to_unicode_map(cmap)
+                for code, glyph_name in differences.items():
+                    expected = _glyph_name_unicode(glyph_name)
+                    mapped = unicode_map.get(code)
+                    if expected is None or mapped is None or expected == mapped:
+                        continue
+                    key = (page_index + 1, code, glyph_name, mapped)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    conflicts.append(
+                        MappingConflict(page_index + 1, basefont, code, glyph_name, expected, mapped)
+                    )
+            for region_index, table in enumerate(page.find_tables().tables, start=1):
+                x0, y0, x1, y1 = (float(value) for value in table.bbox)
+                # PyMuPDF table boxes can start below a header row; include the
+                # nearby header cells while leaving captions above the table out.
+                y0 = max(float(page.rect.y0), y0 - TABLE_HEADER_PADDING_PT)
+                regions.append(PdfVisualRegion(
+                    source_item_ref=f"pymupdf:page:{page_index + 1}:table:{region_index}",
+                    element_kind="table",
+                    page=page_index + 1,
+                    bbox=(x0, y0, x1, y1),
+                    page_height=float(page.rect.height),
+                    detector=f"Page.find_tables (top padding {TABLE_HEADER_PADDING_PT:g} pt)",
+                ))
+            for image_index, image in enumerate(page.get_image_info(xrefs=True), start=1):
+                x0, y0, x1, y1 = image["bbox"]
+                regions.append(PdfVisualRegion(
+                    source_item_ref=f"pymupdf:page:{page_index + 1}:image:{image_index}",
+                    element_kind="image",
+                    page=page_index + 1,
+                    bbox=(float(x0), float(y0), float(x1), float(y1)),
+                    page_height=float(page.rect.height),
+                    detector="Page.get_image_info",
+                ))
+    finally:
+        document.close()
+    logger_info = version("pymupdf")
+    # Preserve the detector version in the detector name for later provenance.
+    regions = [
+        PdfVisualRegion(
+            region.source_item_ref, region.element_kind, region.page, region.bbox,
+            region.page_height, f"{region.detector} (PyMuPDF {logger_info})",
+        )
+        for region in regions
+    ]
+    return PdfScanResult(conflicts, regions, text_spans)
+
+
+def find_mapping_conflicts(pdf_path: Path) -> list[MappingConflict]:
+    """Compatibility wrapper for callers needing only font conflicts."""
+    return scan_pdf(pdf_path).mapping_conflicts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Check PDF custom font encodings against their ToUnicode maps."
+    )
+    parser.add_argument("pdf", type=Path, help="PDF file to inspect.")
+    args = parser.parse_args()
+    if not args.pdf.is_file() or args.pdf.suffix.lower() != ".pdf":
+        parser.error(f"PDF not found: {args.pdf}")
+
+    conflicts = find_mapping_conflicts(args.pdf)
+    if not conflicts:
+        print("No conflicting glyph-name and ToUnicode mappings found.")
+        return
+
+    print(f"Found {len(conflicts)} conflicting font mappings in {args.pdf.name}:")
+    for conflict in conflicts:
+        print(
+            f"page={conflict.page} font={conflict.font} code=0x{conflict.code:02X} "
+            f"glyph=/{conflict.glyph_name} expected={conflict.expected!r} "
+            f"ToUnicode={conflict.mapped!r}"
+        )
+
+
+if __name__ == "__main__":
+    main()
