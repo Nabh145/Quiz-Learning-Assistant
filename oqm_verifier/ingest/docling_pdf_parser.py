@@ -24,6 +24,18 @@ def latex_restore(latex: str) -> str:
     return restored
 
 
+def _remap_index(index: int, edits: list[tuple[int, int, int]]) -> int:
+    shift = 0
+    for start, end, replacement_length in edits:
+        if index < start:
+            break
+        if index >= end:
+            shift += replacement_length - (end - start)
+        elif index > start:
+            return start + shift
+    return index + shift
+
+
 def latex_restore_with_spans(
     latex: str, spans: tuple[tuple[int, int], ...] | list[tuple[int, int]]
 ) -> tuple[str, tuple[tuple[int, int], ...]]:
@@ -35,17 +47,6 @@ def latex_restore_with_spans(
         (re.compile(r"(?<!\\)\s+([_^])"), r"\1"),
         (re.compile(r"(?<!\\)([_^])\s+"), r"\1"),
     )
-
-    def remap(index: int, edits: list[tuple[int, int, int]]) -> int:
-        shift = 0
-        for start, end, replacement_length in edits:
-            if index < start:
-                break
-            if index >= end:
-                shift += replacement_length - (end - start)
-            elif index > start:
-                return start + shift
-        return index + shift
 
     leading_trim = len(latex) - len(latex.lstrip())
     restored = latex.strip()
@@ -76,7 +77,7 @@ def latex_restore_with_spans(
         pieces.append(restored[cursor:])
         restored = "".join(pieces)
         mapped_spans = tuple(
-            (remap(start, edits), remap(end, edits)) for start, end in mapped_spans
+            (_remap_index(start, edits), _remap_index(end, edits)) for start, end in mapped_spans
         )
     return restored, mapped_spans
 
@@ -110,7 +111,40 @@ class ExtractedPDF:
         return next((title.text for title in self.titles if title.text.strip()), None)
 
 
-def restore_formula_items(extracted: ExtractedPDF) -> ExtractedPDF:
+def _restore_repeated_boxed_word(
+    latex: str,
+    span: tuple[int, int],
+    provenance: ProvenanceItem,
+    pdf_scan: PdfScanResult,
+) -> tuple[str, tuple[int, int]]:
+    """Use native PDF text when repeated recognized labels match vector boxes."""
+    pattern = re.compile(r"\[\s*\\text\s*\{\s*([A-Za-z]+)\s*\}\s*\]")
+    labels = pattern.findall(latex)
+    if len(labels) < 2 or len(set(labels)) != 1:
+        return latex, span
+
+    source_words = []
+    for word in pdf_scan.boxed_words:
+        if word.page != provenance.page_no:
+            continue
+        formula = provenance.bbox.to_top_left_origin(word.page_height)
+        left, top, right, bottom = word.bbox
+        if formula.l <= left < right <= formula.r and formula.t <= top < bottom <= formula.b:
+            source_words.append(word.text)
+    if len(source_words) != len(labels) or len(set(source_words)) != 1:
+        return latex, span
+
+    replacement = r"\boxed{\text{" + source_words[0] + "}}"
+    edits = [(match.start(), match.end(), len(replacement)) for match in pattern.finditer(latex)]
+    start, end = span
+    return pattern.sub(lambda _: replacement, latex), (
+        _remap_index(start, edits), _remap_index(end, edits)
+    )
+
+
+def restore_formula_items(
+    extracted: ExtractedPDF, *, pdf_scan: PdfScanResult | None = None
+) -> ExtractedPDF:
     """Return formula items in their final stored form with aligned provenance."""
     restored_items: list[ExtractedItem] = []
     for item in extracted.items:
@@ -123,6 +157,11 @@ def restore_formula_items(extracted: ExtractedPDF) -> ExtractedPDF:
         restored_text, spans = latex_restore_with_spans(
             item.text, [entry.charspan for entry in item.provenance]
         )
+        if pdf_scan is not None and len(spans) == 1:
+            restored_text, span = _restore_repeated_boxed_word(
+                restored_text, spans[0], item.provenance[0], pdf_scan
+            )
+            spans = (span,)
         provenance = tuple(
             entry.model_copy(update={"charspan": span})
             for entry, span in zip(item.provenance, spans, strict=True)

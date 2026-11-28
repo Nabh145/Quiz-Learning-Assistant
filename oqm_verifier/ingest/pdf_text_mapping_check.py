@@ -47,6 +47,16 @@ class PdfTextSpan:
     text: str
 
 
+@dataclass(frozen=True)
+class PdfBoxedWord:
+    """A single native PDF word enclosed by a stroked rectangle."""
+
+    page: int
+    page_height: float
+    bbox: tuple[float, float, float, float]
+    text: str
+
+
 @dataclass
 class PdfScanResult:
     """Geometry and font findings gathered in one PyMuPDF page pass."""
@@ -55,6 +65,7 @@ class PdfScanResult:
     visual_regions: list[PdfVisualRegion]
     text_spans: list[PdfTextSpan]
     formula_crop_warnings: list[str] = field(default_factory=list)
+    boxed_words: list[PdfBoxedWord] = field(default_factory=list)
 
 
 def _encoding_differences(font_object_text: str) -> dict[int, str]:
@@ -175,18 +186,45 @@ def _table_regions(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str]]:
     return regions
 
 
+def _boxed_words(
+    page: pymupdf.Page, page_number: int, text_spans: list[PdfTextSpan]
+) -> list[PdfBoxedWord]:
+    """Find standalone native text spans inside explicit vector rectangles."""
+    spans = [(span, pymupdf.Rect(span.bbox)) for span in text_spans]
+    words = []
+    seen = set()
+    for drawing in page.get_drawings():
+        if drawing["type"] != "s" or len(drawing["items"]) != 1:
+            continue
+        # The first drawing command identifies a rectangle primitive.
+        command, *_ = drawing["items"][0]
+        if command != "re":
+            continue
+        box = drawing["rect"]
+        bounds = tuple(box)
+        if bounds in seen:
+            continue
+        seen.add(bounds)
+        enclosed = [span for span, rect in spans if box.contains(rect)]
+        if len(enclosed) == 1 and re.fullmatch(r"[A-Za-z]+", enclosed[0].text):
+            words.append(PdfBoxedWord(page_number, page.rect.height, bounds, enclosed[0].text))
+    return words
+
+
 def scan_pdf(pdf_path: Path) -> PdfScanResult:
     """Scan font mappings, visual regions, and text spans in one PDF pass."""
     document = pymupdf.open(pdf_path)
     conflicts: list[MappingConflict] = []
     regions: list[PdfVisualRegion] = []
     text_spans: list[PdfTextSpan] = []
+    boxed_words: list[PdfBoxedWord] = []
     seen: set[ConflictKey] = set()
     try:
         for page_index in range(document.page_count):
             page = document[page_index]
             # Preserve line/span boxes so formula crops can avoid nearby prose.
             text_dict = page.get_text("dict")
+            page_spans: list[PdfTextSpan] = []
             for block_index, block in enumerate(text_dict.get("blocks", [])):
                 for line_index, line in enumerate(block.get("lines", [])):
                     for span_index, span in enumerate(line.get("spans", [])):
@@ -196,7 +234,7 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
                             continue
                         # PyMuPDF span bbox coordinates are x0, y0, x1, y1 (top-left origin).
                         x0, y0, x1, y1 = (float(value) for value in bbox_values)
-                        text_spans.append(PdfTextSpan(
+                        page_spans.append(PdfTextSpan(
                             source_ref=(
                                 f"pymupdf:page:{page_index + 1}:"
                                 f"block:{block_index}:line:{line_index}:span:{span_index}"
@@ -205,6 +243,8 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
                             bbox=(x0, y0, x1, y1),
                             text=span_text,
                         ))
+            text_spans.extend(page_spans)
+            boxed_words.extend(_boxed_words(page, page_index + 1, page_spans))
             for font_info in page.get_fonts(full=True):
                 # font_xref locates the PDF font object; basefont is its reportable font name.
                 font_xref, _, _, basefont, _, _, _ = font_info
@@ -259,7 +299,7 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
         )
         for region in regions
     ]
-    return PdfScanResult(conflicts, regions, text_spans)
+    return PdfScanResult(conflicts, regions, text_spans, boxed_words=boxed_words)
 
 
 def find_mapping_conflicts(pdf_path: Path) -> list[MappingConflict]:

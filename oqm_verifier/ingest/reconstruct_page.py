@@ -286,7 +286,7 @@ def reconstruct_page_from_pdf(source_path: Path, page_number: int) -> tuple[str,
     )
     # Match ingestion's canonical formula text and provenance mapping without
     # retaining a second, uncorrected copy of the extracted formula.
-    extracted = restore_formula_items(extracted)
+    extracted = restore_formula_items(extracted, pdf_scan=pdf_scan)
     if page_number > extracted.page_count:
         raise ValueError("The requested physical page does not exist in the PDF.")
 

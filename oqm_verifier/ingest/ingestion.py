@@ -417,7 +417,7 @@ def prepare_build(
     extracted, elements = _omit_table_text(extracted, selected_regions, visual_warnings)
     # Persist only corrected, restored formula text. Its provenance offsets are
     # remapped by the adapter to refer to this final stored representation.
-    extracted = restore_formula_items(extracted)
+    extracted = restore_formula_items(extracted, pdf_scan=pdf_scan)
     logger.info(
         "Docling extraction complete: file=%s pages=%d items=%d formulas=%d elapsed_seconds=%.2f",
         path.name, extracted.page_count, len(extracted.items),
