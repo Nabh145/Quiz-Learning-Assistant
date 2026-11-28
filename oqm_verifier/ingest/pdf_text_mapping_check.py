@@ -138,6 +138,43 @@ def _glyph_name_unicode(name: str) -> str | None:
     return None
 
 
+def _table_regions(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str]]:
+    """Keep primary detections and confirm missed layout boxes using aligned text."""
+    primary = [pymupdf.Rect(table.bbox) for table in page.find_tables().tables]
+    regions = [
+        (
+            pymupdf.Rect(box.x0, max(page.rect.y0, box.y0 - TABLE_HEADER_PADDING_PT),
+                         box.x1, box.y1),
+            f"Page.find_tables (top padding {TABLE_HEADER_PADDING_PT:g} pt)",
+        )
+        for box in primary
+    ]
+    layout_tables = [
+        pymupdf.Rect(entry[:4])
+        for entry in (getattr(page, "layout_information", None) or [])
+        if entry[-1] == "table"
+    ]
+    for box in layout_tables:
+        area = box.get_area()
+        if not area or any((box & found).get_area() / area >= 0.6 for found in primary):
+            continue
+        finder = page.find_tables(clip=box, strategy="text", use_layout=False)
+        for table in finder.tables:
+            if table.row_count < 2 or table.col_count < 2:
+                continue
+            populated_rows = sum(
+                sum(bool(cell and cell.strip()) for cell in row) >= 2
+                for row in table.extract()
+            )
+            if populated_rows >= 2:
+                # The layout box includes merged headers the text grid can miss.
+                # Keep it unpadded so nearby captions and prose stay outside.
+                regions.append((box, "Page.find_tables (layout-clipped text fallback)"))
+                primary.append(box)
+                break
+    return regions
+
+
 def scan_pdf(pdf_path: Path) -> PdfScanResult:
     """Scan font mappings, visual regions, and text spans in one PDF pass."""
     document = pymupdf.open(pdf_path)
@@ -192,18 +229,14 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
                     conflicts.append(
                         MappingConflict(page_index + 1, basefont, code, glyph_name, expected, mapped)
                     )
-            for region_index, table in enumerate(page.find_tables().tables, start=1):
-                x0, y0, x1, y1 = (float(value) for value in table.bbox)
-                # PyMuPDF table boxes can start below a header row; include the
-                # nearby header cells while leaving captions above the table out.
-                y0 = max(float(page.rect.y0), y0 - TABLE_HEADER_PADDING_PT)
+            for region_index, (box, detector) in enumerate(_table_regions(page), start=1):
                 regions.append(PdfVisualRegion(
                     source_item_ref=f"pymupdf:page:{page_index + 1}:table:{region_index}",
                     element_kind="table",
                     page=page_index + 1,
-                    bbox=(x0, y0, x1, y1),
+                    bbox=tuple(box),
                     page_height=float(page.rect.height),
-                    detector=f"Page.find_tables (top padding {TABLE_HEADER_PADDING_PT:g} pt)",
+                    detector=detector,
                 ))
             for image_index, image in enumerate(page.get_image_info(xrefs=True), start=1):
                 x0, y0, x1, y1 = image["bbox"]
