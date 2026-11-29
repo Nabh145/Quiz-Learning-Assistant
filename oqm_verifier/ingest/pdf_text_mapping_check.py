@@ -57,6 +57,14 @@ class PdfBoxedWord:
     text: str
 
 
+@dataclass(frozen=True)
+class PdfHorizontalRule:
+    page: int
+    left: float
+    right: float
+    y: float
+
+
 @dataclass
 class PdfScanResult:
     """Geometry and font findings gathered in one PyMuPDF page pass."""
@@ -66,6 +74,7 @@ class PdfScanResult:
     text_spans: list[PdfTextSpan]
     formula_crop_warnings: list[str] = field(default_factory=list)
     boxed_words: list[PdfBoxedWord] = field(default_factory=list)
+    horizontal_rules: list[PdfHorizontalRule] = field(default_factory=list)
 
 
 def _encoding_differences(font_object_text: str) -> dict[int, str]:
@@ -187,13 +196,13 @@ def _table_regions(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str]]:
 
 
 def _boxed_words(
-    page: pymupdf.Page, page_number: int, text_spans: list[PdfTextSpan]
+    page: pymupdf.Page, page_number: int, text_spans: list[PdfTextSpan], drawings: list[dict]
 ) -> list[PdfBoxedWord]:
     """Find standalone native text spans inside explicit vector rectangles."""
     spans = [(span, pymupdf.Rect(span.bbox)) for span in text_spans]
     words = []
     seen = set()
-    for drawing in page.get_drawings():
+    for drawing in drawings:
         if drawing["type"] != "s" or len(drawing["items"]) != 1:
             continue
         # The first drawing command identifies a rectangle primitive.
@@ -219,6 +228,7 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
     text_spans: list[PdfTextSpan] = []
     boxed_words: list[PdfBoxedWord] = []
     seen: set[ConflictKey] = set()
+    horizontal_rules: list[PdfHorizontalRule] = []
     try:
         for page_index in range(document.page_count):
             page = document[page_index]
@@ -244,7 +254,17 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
                             text=span_text,
                         ))
             text_spans.extend(page_spans)
-            boxed_words.extend(_boxed_words(page, page_index + 1, page_spans))
+            drawings = page.get_drawings()
+            boxed_words.extend(_boxed_words(page, page_index + 1, page_spans, drawings))
+            for drawing in drawings:
+                commands = drawing["items"]
+                if drawing["type"] == "s" and len(commands) == 1 and commands[0][0] == "l":
+                    # A line command supplies its two PDF points.
+                    _, first, last = commands[0]
+                    if first.y == last.y and first.x != last.x:
+                        horizontal_rules.append(PdfHorizontalRule(
+                            page_index + 1, min(first.x, last.x), max(first.x, last.x), first.y
+                        ))
             for font_info in page.get_fonts(full=True):
                 # font_xref locates the PDF font object; basefont is its reportable font name.
                 font_xref, _, _, basefont, _, _, _ = font_info
@@ -299,7 +319,10 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
         )
         for region in regions
     ]
-    return PdfScanResult(conflicts, regions, text_spans, boxed_words=boxed_words)
+    return PdfScanResult(
+        conflicts, regions, text_spans, boxed_words=boxed_words,
+        horizontal_rules=horizontal_rules,
+    )
 
 
 def find_mapping_conflicts(pdf_path: Path) -> list[MappingConflict]:

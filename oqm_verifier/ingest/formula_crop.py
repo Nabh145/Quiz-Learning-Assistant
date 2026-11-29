@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
+
+from PIL import Image
 
 from docling.datamodel.base_models import ItemAndImageEnrichmentElement
 from docling_core.types.doc import BoundingBox, CoordOrigin
@@ -62,6 +65,18 @@ class GeometryAwareFormulaEnrichment:
         crop_box, overlaps_text = self._formula_crop_box(
             formula_box, neighboring_spans, page.size.width, page.size.height
         )
+        if crop_box.b < formula_box.b:
+            denominators = self._parallel_fraction_denominators(formula_box, page_number)
+            if any(span.source_ref in denominators for span in neighboring_spans):
+                neighboring_spans = [
+                    span for span in neighboring_spans if span.source_ref not in denominators
+                ]
+                adjusted, _ = self._formula_crop_box(
+                    formula_box, neighboring_spans, page.size.width, page.size.height
+                )
+                crop_box = crop_box.model_copy(update={
+                    "b": max(crop_box.b, min(adjusted.b, formula_box.b)),
+                })
         self._log_crop_geometry(
             element, page_number, formula_box, crop_box, neighboring_spans
         )
@@ -80,6 +95,27 @@ class GeometryAwareFormulaEnrichment:
             warning = f"{element.self_ref}: Docling could not render the formula crop."
             self._record_warning(warning)
             return None
+        preceding_boxes = [span.bbox for span in neighboring_spans]
+        for candidate, _ in conv_res.document.iterate_items():
+            if candidate is element or candidate.label != DocItemLabel.FORMULA:
+                continue
+            for entry in candidate.prov:
+                if entry.page_no == page_number:
+                    box = entry.bbox.to_top_left_origin(page.size.height)
+                    preceding_boxes.append((box.l, box.t, box.r, box.b))
+        image, trimmed_rows, ambiguous = self._trim_top_ink(
+            image, formula_box, crop_box, preceding_boxes
+        )
+        if trimmed_rows:
+            logger.debug(
+                "Formula visible-ink crop: item=%s page=%d removed_top_rows=%d",
+                element.self_ref, page_number, trimmed_rows,
+            )
+        elif ambiguous:
+            self._record_warning(
+                f"{element.self_ref} page {page_number}: possible preceding ink at the "
+                "top of the formula crop; no safe trim was confirmed."
+            )
         return ItemAndImageEnrichmentElement(item=element, image=image)
 
     def __call__(self, doc: Any, element_batch: Any) -> Any:
@@ -179,6 +215,106 @@ class GeometryAwareFormulaEnrichment:
                 overlap_height,
                 len(span.text),
             )
+
+    @staticmethod
+    def _trim_top_ink(
+        image: Image.Image,
+        formula: BoundingBox,
+        crop: BoundingBox,
+        preceding_boxes: list[tuple[float, float, float, float]],
+    ) -> tuple[Image.Image, int, bool]:
+        """Trim only visibly separated preceding ink in the top padding."""
+        preceding = [
+            (left, right) for left, top, right, bottom in preceding_boxes
+            if left < formula.r and right > formula.l
+            and top < crop.t < bottom and top < formula.t
+        ]
+        if not preceding or crop.t >= formula.t:
+            return image, 0, False
+
+        width, height = image.size
+        scale_x = width / (crop.r - crop.l)
+        scale_y = height / (crop.b - crop.t)
+        cut = math.ceil((formula.t - crop.t) * scale_y)
+        # Require a clear row gap of at least 1 pt on each side of the cut.
+        clearance = max(2, math.ceil(scale_y))
+        if not clearance < cut < height - clearance:
+            return image, 0, False
+
+        ink = image.convert("L").point(lambda value: 255 if value < 220 else 0)
+        if ink.crop((0, 0, width, 1)).getbbox() is None:
+            return image, 0, False
+        if ink.crop((0, cut - clearance, width, cut + clearance)).getbbox():
+            return image, 0, True
+
+        prefix = ink.crop((0, 0, width, cut)).getbbox()
+        retained = ink.crop((0, cut, width, height)).getbbox()
+        if prefix is None or retained is None:
+            return image, 0, True
+        # Check the ink against the preceding region, allowing one raster pixel
+        # at either edge for antialiasing and coordinate rounding.
+        left, _, right, _ = prefix
+        if not any(
+            (x0 - crop.l) * scale_x - 1 <= left
+            and right <= (x1 - crop.l) * scale_x + 1
+            for x0, x1 in preceding
+        ):
+            return image, 0, True
+        left, top, right, bottom = retained
+        if (
+            right - left < (formula.r - formula.l) * scale_x / 2
+            or top > (height - cut) / 3
+            or bottom < (height - cut) / 2
+        ):
+            return image, 0, True
+        return image.crop((0, cut, width, height)), cut, False
+
+    def _parallel_fraction_denominators(
+        self, formula: BoundingBox, page_number: int
+    ) -> set[str]:
+        """Identify centered single-token denominators under parallel fraction rules."""
+        rules = [
+            rule for rule in self._scan.horizontal_rules
+            if rule.page == page_number
+            and formula.l <= rule.left < rule.right <= formula.r
+            and formula.t < rule.y < formula.b
+        ]
+        # Separate, level rules support adjacent fractions. Leave isolated lines,
+        # nested fractions, and geometry outside the detected formula unchanged.
+        if (
+            len(rules) < 2
+            or max(rule.y for rule in rules) - min(rule.y for rule in rules) > 1
+        ):
+            return set()
+        rules.sort(key=lambda rule: rule.left)
+        if any(left.right >= right.left for left, right in zip(rules, rules[1:])):
+            return set()
+
+        spans = [span for span in self._scan.text_spans if span.page == page_number]
+        denominators = set()
+        for rule in rules:
+            width = rule.right - rule.left
+            center = (rule.left + rule.right) / 2
+            candidates = []
+            numerator = False
+            for span in spans:
+                left, top, right, bottom = span.bbox
+                if not rule.left <= left < right <= rule.right:
+                    continue
+                height = bottom - top
+                if formula.t <= (top + bottom) / 2 < rule.y and bottom >= rule.y - height:
+                    numerator = True
+                if (
+                    span.text.isalnum() and right - left < width / 2
+                    and abs((left + right) / 2 - center) <= max(1.0, width * 0.05)
+                    and 0 <= top - rule.y <= height / 2
+                    and (top + bottom) / 2 <= formula.b
+                ):
+                    candidates.append(span.source_ref)
+            if not numerator or len(candidates) != 1:
+                return set()
+            denominators.add(candidates[0])
+        return denominators
 
     def _neighboring_text_spans(
         self, doc: Any, page_number: int, page_height: float
