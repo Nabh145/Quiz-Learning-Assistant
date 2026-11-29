@@ -60,6 +60,17 @@ class PdfBoxedWord:
 
 
 @dataclass(frozen=True)
+class PdfGlyph:
+    """A rendered character and its verified native equivalent, if available."""
+
+    page: int
+    page_height: float
+    origin: tuple[float, float]
+    mapped: str
+    expected: str
+
+
+@dataclass(frozen=True)
 class PdfHorizontalRule:
     page: int
     left: float
@@ -76,6 +87,7 @@ class PdfScanResult:
     text_spans: list[PdfTextSpan]
     formula_crop_warnings: list[str] = field(default_factory=list)
     boxed_words: list[PdfBoxedWord] = field(default_factory=list)
+    symbol_glyphs: list[PdfGlyph] = field(default_factory=list)
     horizontal_rules: list[PdfHorizontalRule] = field(default_factory=list)
 
 
@@ -226,6 +238,54 @@ def _boxed_words(
     return words
 
 
+def _verified_symbol_glyphs(
+    page: pymupdf.Page, page_number: int, conflicts: list[MappingConflict]
+) -> list[PdfGlyph]:
+    """Confirm a suspect mapping against every embedded font with the trace name."""
+    candidates = {}
+    for conflict in conflicts:
+        if conflict.expected in {"∈", "−"} and conflict.mapped in {"↓", "↔"}:
+            key = (conflict.font.split("+")[-1], conflict.mapped)
+            candidates.setdefault(key, set()).add(conflict.expected)
+    if not candidates or page.rotation:
+        return []
+
+    fonts = {}
+    for xref, _, _, name, *_ in page.get_fonts(full=True):
+        family = name.split("+")[-1]
+        if not any(key[0] == family for key in candidates):
+            continue
+        try:
+            buffer = page.parent.extract_font(xref)[3]
+            font = pymupdf.Font(fontbuffer=buffer) if buffer else None
+        except (RuntimeError, ValueError):
+            font = None
+        fonts.setdefault(family, []).append(font)
+
+    result = []
+    watched = {ord(mapped) for _, mapped in candidates}
+    for trace in page.get_texttrace():
+        family = trace["font"].split("+")[-1]
+        for code, glyph_id, origin, _ in trace["chars"]:
+            if code not in watched:
+                continue
+            mapped = chr(code)
+            expected = mapped
+            choices = candidates.get((family, mapped), ())
+            embedded = fonts.get(family, ())
+            if len(choices) == 1 and embedded and glyph_id > 0:
+                symbol = next(iter(choices))
+                if all(
+                    font is not None
+                    and font.has_glyph(ord(symbol), fallback=False) == glyph_id
+                    and font.has_glyph(code, fallback=False) != glyph_id
+                    for font in embedded
+                ):
+                    expected = symbol
+            result.append(PdfGlyph(page_number, page.rect.height, origin, mapped, expected))
+    return result
+
+
 def scan_pdf(pdf_path: Path) -> PdfScanResult:
     """Scan font mappings, visual regions, and text spans in one PDF pass."""
     document = pymupdf.open(pdf_path)
@@ -234,6 +294,7 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
     text_spans: list[PdfTextSpan] = []
     boxed_words: list[PdfBoxedWord] = []
     seen: set[ConflictKey] = set()
+    symbol_glyphs: list[PdfGlyph] = []
     horizontal_rules: list[PdfHorizontalRule] = []
     try:
         for page_index in range(document.page_count):
@@ -269,6 +330,7 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
                         horizontal_rules.append(PdfHorizontalRule(
                             page_index + 1, min(first.x, last.x), max(first.x, last.x), first.y
                         ))
+            page_conflicts: list[MappingConflict] = []
             for font_info in page.get_fonts(full=True):
                 # font_xref locates the PDF font object; basefont is its reportable font name.
                 font_xref, _, _, basefont, _, _, _ = font_info
@@ -290,9 +352,11 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
                     if key in seen:
                         continue
                     seen.add(key)
-                    conflicts.append(
+                    page_conflicts.append(
                         MappingConflict(page_index + 1, basefont, code, glyph_name, expected, mapped)
                     )
+            conflicts.extend(page_conflicts)
+            symbol_glyphs.extend(_verified_symbol_glyphs(page, page_index + 1, page_conflicts))
             for region_index, (box, detector) in enumerate(_table_regions(page), start=1):
                 regions.append(PdfVisualRegion(
                     source_item_ref=f"pymupdf:page:{page_index + 1}:table:{region_index}",
@@ -324,7 +388,7 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
         for region in regions
     ]
     return PdfScanResult(
-        conflicts, regions, text_spans, boxed_words=boxed_words,
+        conflicts, regions, text_spans, boxed_words=boxed_words, symbol_glyphs=symbol_glyphs,
         horizontal_rules=horizontal_rules,
     )
 

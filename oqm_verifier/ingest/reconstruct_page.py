@@ -282,7 +282,7 @@ def reconstruct_page_from_pdf(source_path: Path, page_number: int) -> tuple[str,
         create_pdf_converter(pdf_scan), source_path, page_number
     )
     extracted, _ = apply_source_text_corrections(
-        extracted, source_sha256, pdf_scan.mapping_conflicts
+        extracted, source_sha256, pdf_scan.mapping_conflicts, symbol_glyphs=pdf_scan.symbol_glyphs
     )
     # Match ingestion's canonical formula text and provenance mapping without
     # retaining a second, uncorrected copy of the extracted formula.

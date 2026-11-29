@@ -398,7 +398,7 @@ def prepare_build(
     extracted = extract_pdf(converter, path, page_number)
     # Text-length corrections return provenance spans remapped to the new offsets.
     extracted, applied_correction = apply_source_text_corrections(
-        extracted, source_sha256, mapping_conflicts
+        extracted, source_sha256, mapping_conflicts, symbol_glyphs=pdf_scan.symbol_glyphs
     )
     if applied_correction is not None:
         logger.info(

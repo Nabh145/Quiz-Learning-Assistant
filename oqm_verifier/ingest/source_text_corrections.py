@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 import unicodedata
 
 from oqm_verifier.ingest.docling_pdf_parser import ExtractedItem, ExtractedPDF
-from oqm_verifier.ingest.pdf_text_mapping_check import MappingConflict
+from oqm_verifier.ingest.pdf_text_mapping_check import MappingConflict, PdfGlyph
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +52,8 @@ def apply_source_text_corrections(
     extracted: ExtractedPDF,
     source_sha256: bytes,
     mapping_conflicts: tuple[MappingConflict, ...] | list[MappingConflict] = (),
+    *,
+    symbol_glyphs: tuple[PdfGlyph, ...] | list[PdfGlyph] = (),
 ) -> tuple[ExtractedPDF, AppliedCorrection | None]:
     """Apply reviewed corrections as the canonical text, remapping its spans.
 
@@ -73,7 +75,7 @@ def apply_source_text_corrections(
         ):
             replacements[mapped] = expected
     context_rules = KNOWN_SOURCE_CONTEXT_RULES.get(hash_hex)
-    if not replacements and context_rules is None:
+    if not replacements and context_rules is None and not symbol_glyphs:
         return extracted, None
 
     replacement_count = 0
@@ -100,6 +102,40 @@ def apply_source_text_corrections(
         nonlocal replacement_count
         corrected_text = item.text
         provenance = item.provenance
+        if item.kind.name != "FORMULA":
+            # Change a span only when all instances of the decoded symbol
+            # have matching PDF origins and agree on a single native symbol.
+            edits: dict[int, set[str]] = {}
+            for entry in provenance:
+                start, end = entry.charspan
+                if not 0 <= start < end <= len(corrected_text):
+                    continue
+                for mapped in set(corrected_text[start:end]) & {"↓", "↔"}:
+                    matching = []
+                    for glyph in symbol_glyphs:
+                        if glyph.page != entry.page_no or glyph.mapped != mapped:
+                            continue
+                        box = entry.bbox.to_top_left_origin(glyph.page_height)
+                        x, y = glyph.origin
+                        if box.l <= x <= box.r and box.t <= y <= box.b:
+                            matching.append(glyph.expected)
+                    indexes = [i for i in range(start, end) if corrected_text[i] == mapped]
+                    symbols = set(matching)
+                    if len(matching) != len(indexes) or len(symbols) != 1:
+                        symbols = {mapped}
+                    for index in indexes:
+                        edits.setdefault(index, set()).update(symbols)
+            characters = list(corrected_text)
+            for index, symbols in edits.items():
+                if len(symbols) != 1:
+                    continue
+                symbol = next(iter(symbols))
+                if symbol != characters[index]:
+                    rule = f"verified glyph {characters[index]}→{symbol}"
+                    applied_rules[rule] = applied_rules.get(rule, 0) + 1
+                    replacement_count += 1
+                    characters[index] = symbol
+            corrected_text = "".join(characters)
         for wrong, right in replacements.items():
             count = corrected_text.count(wrong)
             if count:
