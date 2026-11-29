@@ -15,7 +15,7 @@ from docling_core.types.doc.items.text import ListItem, TextItem
 from docling_core.types.doc.labels import DocItemLabel
 from oqm_verifier.ingest.ingestion_settings import PARSER_SETTINGS
 from oqm_verifier.ingest.formula_crop import GeometryAwareFormulaEnrichment
-from oqm_verifier.ingest.pdf_text_mapping_check import PdfScanResult, scan_pdf
+from oqm_verifier.ingest.pdf_text_mapping_check import PdfBoxedWord, PdfScanResult, scan_pdf
 
 
 def latex_restore(latex: str) -> str:
@@ -111,35 +111,115 @@ class ExtractedPDF:
         return next((title.text for title in self.titles if title.text.strip()), None)
 
 
-def _restore_repeated_boxed_word(
+def _ordered_box_label_slots(
+    latex: str, words: list[PdfBoxedWord]
+) -> list[tuple[int, int]]:
+    """Match an isolated argument followed by a set of boxed labels."""
+    argument, first, *rest = words
+    if not (
+        argument.before.endswith("(") and argument.after.startswith(")")
+        and first.before.endswith("{") and rest[-1].after.startswith("}")
+    ):
+        return []
+    members = [first, *rest]
+    if not all(
+        left.after.startswith(",") and right.before.endswith(",")
+        for left, right in zip(members, members[1:])
+    ):
+        return []
+
+    # Accept recognition errors within label slots, but require the outer
+    # parentheses, set braces, and commas to anchor those slots.
+    text = r"\\text\s*\{\s*[A-Za-z]+\s*\}"
+    arguments = list(re.finditer(
+        rf"\(\s*({text}(?:\s*\\[A-Za-z]+)?)\s*\)", latex
+    ))
+    sets = list(re.finditer(r"\\\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\\\}", latex))
+    if len(arguments) != 1 or len(sets) != 1 or arguments[0].end() >= sets[0].start():
+        return []
+    group = sets[0]
+    fragments = list(re.finditer(r"(?:\\,|[^,])+", group[1]))
+    if (
+        len(fragments) != len(members)
+        or fragments[0].start() != 0
+        or fragments[-1].end() != len(group[1])
+        or any(
+            group[1][left.end():right.start()] != ","
+            for left, right in zip(fragments, fragments[1:])
+        )
+    ):
+        return []
+    slots = [arguments[0].span(1)]
+    for fragment in fragments:
+        label = re.fullmatch(
+            rf"\s*(\[\s*{text}(?:\s+(?:\\[A-Za-z]+|[A-Za-z]+))*\s*(?:\\,\s*)?\]?)\s*",
+            fragment[0],
+        )
+        if label is None:
+            return []
+        start = group.start(1) + fragment.start()
+        slots.append((start + label.start(1), start + label.end(1)))
+    return slots
+
+
+def _restore_boxed_words(
     latex: str,
     span: tuple[int, int],
     provenance: ProvenanceItem,
     pdf_scan: PdfScanResult,
 ) -> tuple[str, tuple[int, int]]:
-    """Use native PDF text when repeated recognized labels match vector boxes."""
-    pattern = re.compile(r"\[\s*\\text\s*\{\s*([A-Za-z]+)\s*\}\s*\]")
-    labels = pattern.findall(latex)
-    if len(labels) < 2 or len(set(labels)) != 1:
-        return latex, span
-
-    source_words = []
+    """Use native PDF text when source geometry identifies every label slot."""
+    words = []
     for word in pdf_scan.boxed_words:
         if word.page != provenance.page_no:
             continue
         formula = provenance.bbox.to_top_left_origin(word.page_height)
         left, top, right, bottom = word.bbox
         if formula.l <= left < right <= formula.r and formula.t <= top < bottom <= formula.b:
-            source_words.append(word.text)
-    if len(source_words) != len(labels) or len(set(source_words)) != 1:
+            words.append(word)
+    if len(words) < 2:
         return latex, span
 
-    replacement = r"\boxed{\text{" + source_words[0] + "}}"
-    edits = [(match.start(), match.end(), len(replacement)) for match in pattern.finditer(latex)]
+    labels = list(re.finditer(r"\[\s*\\text\s*\{\s*([A-Za-z]+)\s*\}\s*\]", latex))
+    distinct = {word.text for word in words}
+    if len(distinct) == 1 and len(labels) == len(words) and len({m[1] for m in labels}) == 1:
+        slots = [label.span() for label in labels]
+    elif len(words) >= 3:
+        words.sort(key=lambda word: word.bbox[0])
+        if (
+            max(word.bbox[1] for word in words) >= min(word.bbox[3] for word in words)
+            or any(left.bbox[2] > right.bbox[0] for left, right in zip(words, words[1:]))
+        ):
+            return latex, span
+        explicit = list(re.finditer(
+            r"\\boxed\s*\{\s*\\text\s*\{\s*([A-Za-z]+)\s*\}\s*\}", latex
+        ))
+        if explicit:
+            recognized = [match[1].casefold() for match in explicit]
+            native = [word.text for word in words]
+            if (
+                len(recognized) != len(native)
+                or latex.count(r"\boxed") != len(explicit)
+                or len(set(zip(recognized, native))) != len(set(recognized))
+                or len(set(recognized)) != len(distinct)
+            ):
+                return latex, span
+            slots = [match.span() for match in explicit]
+        elif len(distinct) == len(words):
+            slots = _ordered_box_label_slots(latex, words)
+        else:
+            slots = []
+        if not slots:
+            return latex, span
+    else:
+        return latex, span
+
+    replacements = [r"\boxed{\text{" + word.text + "}}" for word in words]
+    edits = [(start, end, len(value)) for (start, end), value in zip(slots, replacements)]
+    for (start, end), value in reversed(list(zip(slots, replacements))):
+        latex = latex[:start] + value + latex[end:]
     start, end = span
-    return pattern.sub(lambda _: replacement, latex), (
-        _remap_index(start, edits), _remap_index(end, edits)
-    )
+    return latex, (_remap_index(start, edits), _remap_index(end, edits))
 
 
 def restore_formula_items(
@@ -158,7 +238,7 @@ def restore_formula_items(
             item.text, [entry.charspan for entry in item.provenance]
         )
         if pdf_scan is not None and len(spans) == 1:
-            restored_text, span = _restore_repeated_boxed_word(
+            restored_text, span = _restore_boxed_words(
                 restored_text, spans[0], item.provenance[0], pdf_scan
             )
             spans = (span,)

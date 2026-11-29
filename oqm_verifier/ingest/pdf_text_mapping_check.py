@@ -55,6 +55,8 @@ class PdfBoxedWord:
     page_height: float
     bbox: tuple[float, float, float, float]
     text: str
+    before: str = ""
+    after: str = ""
 
 
 @dataclass(frozen=True)
@@ -196,13 +198,12 @@ def _table_regions(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, str]]:
 
 
 def _boxed_words(
-    page: pymupdf.Page, page_number: int, text_spans: list[PdfTextSpan], drawings: list[dict]
+    page: pymupdf.Page, page_number: int, drawings: list[dict] | None = None
 ) -> list[PdfBoxedWord]:
-    """Find standalone native text spans inside explicit vector rectangles."""
-    spans = [(span, pymupdf.Rect(span.bbox)) for span in text_spans]
+    """Read native words and nearby delimiters around explicit vector rectangles."""
     words = []
     seen = set()
-    for drawing in drawings:
+    for drawing in page.get_drawings() if drawings is None else drawings:
         if drawing["type"] != "s" or len(drawing["items"]) != 1:
             continue
         # The first drawing command identifies a rectangle primitive.
@@ -214,9 +215,14 @@ def _boxed_words(
         if bounds in seen:
             continue
         seen.add(bounds)
-        enclosed = [span for span, rect in spans if box.contains(rect)]
-        if len(enclosed) == 1 and re.fullmatch(r"[A-Za-z]+", enclosed[0].text):
-            words.append(PdfBoxedWord(page_number, page.rect.height, bounds, enclosed[0].text))
+        text = page.get_textbox(box).strip()
+        if not re.fullmatch(r"[A-Za-z]+", text):
+            continue
+        width = box.height
+        top, bottom = box.y0 - width / 3, box.y1 + width / 3
+        before = page.get_textbox(pymupdf.Rect(box.x0 - width, top, box.x0, bottom)).strip()
+        after = page.get_textbox(pymupdf.Rect(box.x1, top, box.x1 + width, bottom)).strip()
+        words.append(PdfBoxedWord(page_number, page.rect.height, bounds, text, before, after))
     return words
 
 
@@ -234,7 +240,6 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
             page = document[page_index]
             # Preserve line/span boxes so formula crops can avoid nearby prose.
             text_dict = page.get_text("dict")
-            page_spans: list[PdfTextSpan] = []
             for block_index, block in enumerate(text_dict.get("blocks", [])):
                 for line_index, line in enumerate(block.get("lines", [])):
                     for span_index, span in enumerate(line.get("spans", [])):
@@ -244,7 +249,7 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
                             continue
                         # PyMuPDF span bbox coordinates are x0, y0, x1, y1 (top-left origin).
                         x0, y0, x1, y1 = (float(value) for value in bbox_values)
-                        page_spans.append(PdfTextSpan(
+                        text_spans.append(PdfTextSpan(
                             source_ref=(
                                 f"pymupdf:page:{page_index + 1}:"
                                 f"block:{block_index}:line:{line_index}:span:{span_index}"
@@ -253,9 +258,8 @@ def scan_pdf(pdf_path: Path) -> PdfScanResult:
                             bbox=(x0, y0, x1, y1),
                             text=span_text,
                         ))
-            text_spans.extend(page_spans)
             drawings = page.get_drawings()
-            boxed_words.extend(_boxed_words(page, page_index + 1, page_spans, drawings))
+            boxed_words.extend(_boxed_words(page, page_index + 1, drawings))
             for drawing in drawings:
                 commands = drawing["items"]
                 if drawing["type"] == "s" and len(commands) == 1 and commands[0][0] == "l":
