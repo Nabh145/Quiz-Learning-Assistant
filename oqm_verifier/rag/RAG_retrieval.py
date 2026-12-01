@@ -60,6 +60,7 @@ class EvidenceContext:
     source_spans: tuple[ChunkSourceSpan | FormulaSourceSpan, ...]
     context_type: Literal["semantic", "keyword", "sibling", "formula"]
     cosine_distance: float | None
+    completed: EvidenceContext | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +233,83 @@ def _remove_edge_overlap(
     return excerpt[duplicate_length:]
 
 
+def _complete_leading_item(item: EvidenceContext, previous: Chunk) -> EvidenceContext | None:
+    """Restore a missing source-item prefix without repeating the stored tail."""
+    if not item.source_spans:
+        return None
+    first = item.source_spans[0]
+    missing = first["item_start"]
+    if first.get("chunk_start") != 0 or missing == 0:
+        return None
+    for span in previous.source_spans or []:
+        if (
+            span["item_ref"] != first["item_ref"]
+            or span["page"] != first["page"]
+            or span["item_start"] != 0
+            or span["item_end"] < first["item_end"]
+        ):
+            continue
+        offset = span["chunk_start"]
+        end = offset + missing
+        if previous.chunk_text[end:offset + first["item_end"]] != item.text[:first["chunk_end"]]:
+            continue
+        prefix = previous.chunk_text[offset:end]
+        spans = _clip_source_spans([span], offset, end)
+        shifted = tuple(
+            dict(source, chunk_start=source["chunk_start"] + missing,
+                 chunk_end=source["chunk_end"] + missing)
+            for source in item.source_spans
+        )
+        return replace(item, text=prefix + item.text, source_spans=(*spans, *shifted))
+    return None
+
+
+def remove_completed_overlap(
+    evidence: EvidenceContext, completed: EvidenceContext
+) -> EvidenceContext | None:
+    """Remove redundant occurrences of the restored item from another chunk."""
+    if evidence.document_version_id != completed.document_version_id or evidence.formula_id:
+        return evidence
+    first = completed.source_spans[0]
+    restored_end = completed.source_spans[1]["item_end"]
+    redundant = []
+    for span in evidence.source_spans:
+        if span["item_ref"] == first["item_ref"] and span["page"] == first["page"]:
+            shared_end = min(span["item_end"], restored_end)
+            if shared_end > span["item_start"]:
+                start = span["chunk_start"]
+                redundant.append((start, start + shared_end - span["item_start"]))
+    if not redundant:
+        return evidence
+
+    cursor = 0
+    pieces = []
+    spans = []
+    size = 0
+    for start, end in sorted([*redundant, (len(evidence.text), len(evidence.text))]):
+        if cursor < start:
+            pieces.append(evidence.text[cursor:start])
+            for span in _clip_source_spans(evidence.source_spans, cursor, start):
+                spans.append(dict(
+                    span, chunk_start=span["chunk_start"] + size,
+                    chunk_end=span["chunk_end"] + size,
+                ))
+            size += start - cursor
+        cursor = max(cursor, end)
+    text = "".join(pieces)
+    if not text.strip():
+        return None
+    return replace(
+        evidence,
+        text=text,
+        source_spans=tuple(spans),
+        page_numbers=_pages_from_spans(spans),
+        item_refs=tuple(dict.fromkeys(span["item_ref"] for span in spans)),
+        source_ordinals=tuple(sorted({span["source_ordinal"] for span in spans})),
+        completed=None,
+    )
+
+
 def retrieve_context(
     database: Database,
     question: str,
@@ -365,6 +443,18 @@ def retrieve_context(
             groups.setdefault(
                 (sibling.document_version_id, sibling.parent_chunk_id), []
             ).append(sibling)
+
+    for index, (hit, _) in enumerate(rows):
+        group = groups.get((hit.document_version_id, hit.parent_chunk_id), [])
+        previous = next(
+            (left for left, right in zip(group, group[1:]) if right.chunk_id == hit.chunk_id),
+            None,
+        )
+        item = semantic_evidence[index]
+        if previous is not None and previous.chunk_id not in top_chunk_ids:
+            semantic_evidence[index] = replace(
+                item, completed=_complete_leading_item(item, previous)
+            )
 
     # Keep one excerpt per neighbor chunk even if multiple top hits share it.
     # The first hit seen decides which side's excerpt is kept.

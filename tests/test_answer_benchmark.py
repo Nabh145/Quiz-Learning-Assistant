@@ -68,3 +68,15 @@ def test_failed_cases_keep_completed_usage_and_flag_unknown_cost(monkeypatch):
     assert retrieved.cases[0].result is None
     assert "request failed" in retrieved.cases[0].error
     assert retrieved.average_cost_per_question_usd is None
+
+
+def test_required_prompt_over_budget_stops_before_model_call(monkeypatch):
+    monkeypatch.setattr(RAG_pipeline, "retrieve_context", lambda *args, **kwargs: [PASSAGE])
+    client = Mock()
+
+    with pytest.raises(ValueError, match="exceed the model input budget"):
+        RAG_pipeline.evaluate_answer(
+            Mock(), "word " * 8000, CASE.proposed_answer, client=client,
+        )
+
+    client.responses.create.assert_not_called()

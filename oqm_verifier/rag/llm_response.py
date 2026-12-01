@@ -9,7 +9,7 @@ import os
 from time import perf_counter
 from typing import Callable, Literal, Sequence
 
-from oqm_verifier.rag.RAG_retrieval import EvidenceContext
+from oqm_verifier.rag.RAG_retrieval import EvidenceContext, remove_completed_overlap
 from oqm_verifier.rag.rag_settings import RAG_SETTINGS
 from oqm_verifier.rag.request_metrics import RequestMetrics, log_response_metrics
 
@@ -49,6 +49,93 @@ def _format_evidence(evidence: Sequence[EvidenceContext]) -> str:
     return "\n\n".join(sections)
 
 
+RESPONSE_FORMAT = {
+    "format": {
+        "type": "json_schema",
+        "name": "answer_evaluation",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "verdict": {"type": "string", "enum": list(VERDICTS)},
+                "explanation": {"type": "string"},
+                "evidence_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+            },
+            "required": ["verdict", "explanation", "evidence_ids"],
+            "additionalProperties": False,
+        },
+    }
+}
+
+
+def _format_input(question: str, proposed_answer: str, evidence: Sequence[EvidenceContext]) -> str:
+    return (
+        f"Question:\n{question.strip()}\n\n"
+        f"Proposed answer:\n{proposed_answer.strip()}\n\n"
+        f"Selected source evidence:\n{_format_evidence(evidence)}"
+    )
+
+
+def _resolved_model(model: str | None) -> str:
+    return model or os.environ.get("OPENAI_MODEL") or RAG_SETTINGS.openai_model
+
+
+def prepare_evidence(
+    question: str,
+    proposed_answer: str,
+    evidence: Sequence[EvidenceContext],
+    *,
+    model: str | None = None,
+    max_input_tokens: int = RAG_SETTINGS.max_input_tokens,
+) -> tuple[EvidenceContext, ...]:
+    """Fit evidence to the input budget, then use spare capacity to repair boundaries."""
+    try:
+        import tiktoken
+        encoding = tiktoken.encoding_for_model(_resolved_model(model))
+    except (ImportError, KeyError, OSError, ValueError):
+        encoding = None
+
+    def count(text: str) -> int:
+        # Byte-level OpenAI tokenizers use at most one token per UTF-8 byte.
+        return len(text.encode("utf-8")) if encoding is None else len(
+            encoding.encode(text, disallowed_special=())
+        )
+
+    # Allow room for the schema and request framing in addition to visible text.
+    overhead = count(INSTRUCTIONS) + count(json.dumps(RESPONSE_FORMAT)) + 64
+
+    def fits(items: Sequence[EvidenceContext]) -> bool:
+        return overhead + count(_format_input(question, proposed_answer, items)) <= max_input_tokens
+
+    if not fits(()):
+        raise ValueError("Instructions, question, and proposed answer exceed the model input budget.")
+    selected = list(evidence)
+    while selected and not fits(selected):
+        selected.pop()
+    if evidence and not selected:
+        raise ValueError("The model input budget cannot accommodate any retrieved evidence.")
+
+    for original in evidence:
+        for index, item in enumerate(selected):
+            if item.evidence_id == original.evidence_id:
+                break
+        else:
+            continue
+        if item.completed is None:
+            continue
+        candidate = [
+            item.completed if position == index else remove_completed_overlap(other, item.completed)
+            for position, other in enumerate(selected)
+        ]
+        repaired = [entry for entry in candidate if entry is not None]
+        if fits(repaired):
+            selected = repaired
+    return tuple(selected)
+
+
 def evaluate_answer_with_llm(
     question: str,
     proposed_answer: str,
@@ -64,7 +151,7 @@ def evaluate_answer_with_llm(
     if not evidence:
         raise ValueError("At least one evidence passage is required.")
 
-    selected_model = model or os.environ.get("OPENAI_MODEL") or RAG_SETTINGS.openai_model
+    selected_model = _resolved_model(model)
 
     if client is None:
         from oqm_verifier.rag.openai_api_key_access import ensure_openai_api_key
@@ -82,31 +169,8 @@ def evaluate_answer_with_llm(
         response = client.responses.create(
             model=selected_model,
             instructions=INSTRUCTIONS,
-            input=(
-                f"Question:\n{question.strip()}\n\n"
-                f"Proposed answer:\n{proposed_answer.strip()}\n\n"
-                f"Selected source evidence:\n{_format_evidence(evidence)}"
-            ),
-            text={
-                "format": {
-                    "type": "json_schema",
-                    "name": "answer_evaluation",
-                    "strict": True,
-                    "schema": {
-                        "type": "object",
-                        "properties": {
-                            "verdict": {"type": "string", "enum": list(VERDICTS)},
-                            "explanation": {"type": "string"},
-                            "evidence_ids": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                            },
-                        },
-                        "required": ["verdict", "explanation", "evidence_ids"],
-                        "additionalProperties": False,
-                    },
-                }
-            },
+            input=_format_input(question, proposed_answer, evidence),
+            text=RESPONSE_FORMAT,
             max_output_tokens=RAG_SETTINGS.max_output_tokens,
             store=False,
         )

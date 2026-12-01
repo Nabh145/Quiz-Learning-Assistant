@@ -7,7 +7,7 @@ from typing import Callable, Sequence
 
 from oqm_verifier.rag.RAG_retrieval import EvidenceContext, retrieve_context
 from oqm_verifier.storage.database import Database
-from oqm_verifier.rag.llm_response import AnswerEvaluation, evaluate_answer_with_llm
+from oqm_verifier.rag.llm_response import AnswerEvaluation, evaluate_answer_with_llm, prepare_evidence
 from oqm_verifier.rag.rag_settings import RAG_SETTINGS
 from oqm_verifier.rag.request_metrics import RequestMetrics
 
@@ -51,6 +51,7 @@ def evaluate_answer(
             ),
             evidence=(),
         )
+    evidence = prepare_evidence(question, proposed_answer, evidence, model=model)
     evaluation = evaluate_answer_with_llm(
         question, proposed_answer, evidence, client=client, model=model, on_request=on_request
     )
