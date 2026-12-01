@@ -15,7 +15,7 @@ from oqm_verifier.storage.db_models import Chunk, Formula
 def tokenizer(text, *, add_special_tokens, return_offsets_mapping):
     assert not add_special_tokens and return_offsets_mapping
     return {"offset_mapping": [
-        match.span() for match in re.finditer(r"[^\s.!?।॥]+|[.!?।॥]", text)
+        match.span() for match in re.finditer(r"[^\s.!?]+|[.!?]", text)
     ]}
 
 
@@ -26,12 +26,6 @@ def tokenizer(text, *, add_special_tokens, return_offsets_mapping):
          "following", "Go!\n\nStay."),
         ("These words form a substantially longer first sentence. Go!  Stay?",
          "preceding", "Go!  Stay?"),
-        ("हाँ। ठीक॥ यह एक बहुत लंबा वाक्य है।",
-         "following", "हाँ। ठीक॥"),
-        ("हाँ।ठीक॥यह एक बहुत लंबा वाक्य है।",
-         "following", "हाँ।ठीक॥"),
-        ("यह एक बहुत लंबा पहला वाक्य है। हाँ। ठीक॥",
-         "preceding", "हाँ। ठीक॥"),
         ("The nearest sentence has too many tokens to fit. Go!", "following", ""),
         ("Go! The nearest sentence has too many tokens to fit.", "preceding", ""),
         ("The first sentence is long enough to fit the trailing words. Broken edge",

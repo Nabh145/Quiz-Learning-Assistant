@@ -10,7 +10,6 @@ from typing import Literal, Sequence
 from uuid import UUID
 
 import spacy
-from spacy.util import compile_infix_regex, compile_suffix_regex
 from sqlalchemy import Text, and_, cast, func, literal_column, or_, select
 
 from oqm_verifier.paths import PROJECT_DIR
@@ -28,15 +27,8 @@ from oqm_verifier.ingest.ingestion_settings import EMBEDDING_MODEL_SETTINGS
 from oqm_verifier.rag.rag_settings import RAG_SETTINGS
 
 
-_SENTENCE_ENDINGS = (".", "!", "?", "।", "॥")
+_SENTENCE_ENDINGS = (".", "!", "?")
 _SENTENCE_NLP = spacy.blank("xx")
-# Split Hindi stops even when there is no space between sentences.
-_SENTENCE_NLP.tokenizer.infix_finditer = compile_infix_regex(
-    (*_SENTENCE_NLP.Defaults.infixes, r"[।॥]")
-).finditer
-_SENTENCE_NLP.tokenizer.suffix_search = compile_suffix_regex(
-    (*_SENTENCE_NLP.Defaults.suffixes, r"[।॥]")
-).search
 _SENTENCE_NLP.add_pipe("sentencizer", config={"punct_chars": list(_SENTENCE_ENDINGS)})
 
 
