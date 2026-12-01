@@ -102,7 +102,7 @@ def test_retrieval_expands_sibling_and_attached_formula(monkeypatch):
     database = MagicMock()
     database.session.return_value.__enter__.return_value = session
 
-    evidence = retrieval.retrieve_context(database, "What is the evidence?")
+    evidence = retrieval.retrieve_context(database, "What is the evidence?", hybrid=False)
 
     assert [item.context_type for item in evidence] == ["semantic", "sibling", "formula"]
     assert (evidence[1].chunk_id, evidence[1].text, evidence[1].page_numbers) == (

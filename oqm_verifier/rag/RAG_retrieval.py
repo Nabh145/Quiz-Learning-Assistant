@@ -1,4 +1,4 @@
-"""Retrieve semantic passages and provenance-preserving sibling context."""
+"""Retrieve hybrid search passages and provenance-preserving sibling context."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from uuid import UUID
 
 import spacy
 from spacy.util import compile_infix_regex, compile_suffix_regex
-from sqlalchemy import and_, or_, select
+from sqlalchemy import Text, and_, cast, func, literal_column, or_, select
 
 from oqm_verifier.paths import PROJECT_DIR
 from oqm_verifier.storage.database import Database
@@ -58,7 +58,7 @@ class EvidenceContext:
     source_ordinals: tuple[int, ...]
     text: str
     source_spans: tuple[ChunkSourceSpan | FormulaSourceSpan, ...]
-    context_type: Literal["semantic", "sibling", "formula"]
+    context_type: Literal["semantic", "keyword", "sibling", "formula"]
     cosine_distance: float | None
 
 
@@ -237,6 +237,8 @@ def retrieve_context(
     question: str,
     *,
     limit: int = RAG_SETTINGS.retrieval_limit,
+    hybrid: bool = True,
+    candidate_limit: int = RAG_SETTINGS.retrieval_candidate_limit,
 ) -> list[EvidenceContext]:
     """Retrieve from active READY versions represented in source_truth."""
     question = question.strip()
@@ -244,6 +246,9 @@ def retrieve_context(
         raise ValueError("Question must not be empty.")
     if limit < 1:
         raise ValueError("Retrieval limit must be at least 1.")
+
+    if candidate_limit < 1:
+        raise ValueError("Candidate limit must be at least 1.")
 
     source_versions = _active_ready_versions(database)
     if not source_versions:
@@ -259,16 +264,45 @@ def retrieve_context(
         raise RuntimeError("The query embedding dimension does not match the stored vectors.")
 
     distance = Chunk.embedding.cosine_distance(query_vector).label("cosine_distance")
-    statement = (
+    scope = (
+        Chunk.document_version_id.in_(version_ids),
+        Chunk.chunk_kind == "searchable",
+    )
+    search_limit = max(limit, candidate_limit) if hybrid else limit
+    semantic = (
         select(Chunk, distance)
-        .where(Chunk.document_version_id.in_(version_ids))
-        .where(Chunk.chunk_kind == "searchable")
-        .order_by(distance, Chunk.ordinal)
-        .limit(limit)
+        .where(*scope)
+        .order_by(distance, Chunk.ordinal, Chunk.chunk_id)
+        .limit(search_limit)
     )
 
     with database.session() as session:
-        rows = session.execute(statement).all()
+        rows = session.execute(semantic).all()
+        if hybrid:
+            # Normalize and quote tokens in PostgreSQL before changing AND to OR.
+            # Natural-language questions can match passages containing only some terms.
+            english = literal_column("'english'")
+            normalized = func.plainto_tsquery(english, question)
+            query = func.to_tsquery(english, func.replace(cast(normalized, Text), " & ", " | "))
+            keyword_rank = func.ts_rank_cd(Chunk.search_tsv, query)
+            keyword = (
+                select(Chunk)
+                .where(*scope, Chunk.search_tsv.bool_op("@@")(query))
+                .order_by(keyword_rank.desc(), Chunk.ordinal, Chunk.chunk_id)
+                .limit(search_limit)
+            )
+            keyword_chunks = session.scalars(keyword).all()
+            candidates = {chunk.chunk_id: (chunk, score) for chunk, score in rows}
+            scores: dict[UUID, float] = {}
+            for ranking in ([chunk for chunk, _ in rows], keyword_chunks):
+                for rank, chunk in enumerate(ranking, start=1):
+                    candidates.setdefault(chunk.chunk_id, (chunk, None))
+                    scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + (
+                        1 / (RAG_SETTINGS.rrf_rank_constant + rank)
+                    )
+            ranked_ids = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))
+            rows = [candidates[chunk_id] for chunk_id in ranked_ids[:limit]]
+
         top_chunk_ids = {chunk.chunk_id for chunk, _ in rows}
         top_texts = [chunk.chunk_text for chunk, _ in rows]
 
@@ -320,8 +354,8 @@ def retrieve_context(
             })),
             text=chunk.chunk_text,
             source_spans=spans,
-            context_type="semantic",
-            cosine_distance=float(cosine_distance),
+            context_type="keyword" if cosine_distance is None else "semantic",
+            cosine_distance=float(cosine_distance) if cosine_distance is not None else None,
         ))
 
     # Group chunks by version and parent so neighbor lookup stays within one section.
