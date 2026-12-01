@@ -114,6 +114,50 @@ def _run_evaluation(question: str, proposed_answer: str) -> None:
     }, ensure_ascii=False, indent=2))
 
 
+def _run_quiz(topic: str, difficulty: str, document_names: list[str] | None) -> None:
+    from oqm_verifier.rag.quiz import generate_question, grade_question
+    from oqm_verifier.storage.database import Database
+
+    database = Database()
+    try:
+        turn = generate_question(
+            database, topic, difficulty=difficulty, document_names=document_names
+        )
+    finally:
+        database.close()
+
+    print(turn.question)
+    learner_answer = input("Your answer: ").strip()
+    result = grade_question(turn, learner_answer)
+    print(f"{result.evaluation.verdict}: {result.evaluation.explanation}")
+    if result.evaluation.evidence_ids:
+        pages = ", ".join(map(str, turn.evidence.page_numbers))
+        source = f"{turn.evidence.document_name}, PDF pages {pages}"
+        if turn.evidence.section_heading:
+            source += f" — {turn.evidence.section_heading}"
+        print(f"Source: {source}")
+
+
+def _run_answer(question: str, *, show_cost: bool = False) -> None:
+    from contextlib import redirect_stdout
+
+    from oqm_verifier.rag.answer_finder import find_answer
+    from oqm_verifier.storage.database import Database
+
+    database = Database()
+    try:
+        with redirect_stdout(sys.stderr):
+            result = find_answer(database, question)
+    finally:
+        database.close()
+    print(result.answer or "The available sources do not provide enough evidence to answer.")
+    if show_cost:
+        cost = result.estimated_cost_usd
+        display_cost = "unavailable" if cost is None else f"${cost:.8f}"
+        print(f"Estimated API cost for this answer: {display_cost}")
+        print("Remaining API credit balance: see OpenAI's API billing overview.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="oqm_verifier")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -171,7 +215,30 @@ def main() -> None:
     evaluate.add_argument("question", help="Question the proposed answer addresses.")
     evaluate.add_argument("proposed_answer", help="Answer to evaluate.")
 
+    quiz = commands.add_parser("quiz", help="Run one source-grounded quiz question.")
+    quiz.add_argument("topic", help="Topic from the indexed PDFs.")
+    quiz.add_argument("--difficulty", default="introductory")
+    quiz.add_argument("--pdf", nargs="+", help="Limit retrieval to these space-separated indexed PDF names.")
+
+    answer = commands.add_parser("answer", help="Answer from all active READY documents in PostgreSQL.")
+    answer.add_argument("question", help="Question to answer from the indexed corpus.")
+    answer.add_argument("--cost", action="store_true", help="Show the estimated API cost of this answer.")
+
     args = parser.parse_args()
+
+    if args.command == "answer":
+        try:
+            _run_answer(args.question, show_cost=args.cost)
+        except (RuntimeError, ValueError) as error:
+            answer.error(str(error))
+        return
+
+    if args.command == "quiz":
+        try:
+            _run_quiz(args.topic, args.difficulty, args.pdf)
+        except (EOFError, LookupError, RuntimeError, ValueError) as error:
+            quiz.error(str(error) or "No learner answer was provided.")
+        return
 
     if args.command == "evaluate":
         if not args.question.strip() or not args.proposed_answer.strip():

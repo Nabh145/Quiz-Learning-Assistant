@@ -91,6 +91,27 @@ def prepare_evidence(
     model: str | None = None,
     max_input_tokens: int = RAG_SETTINGS.max_input_tokens,
 ) -> tuple[EvidenceContext, ...]:
+    return fit_evidence(
+        evidence,
+        format_input=lambda items: _format_input(question, proposed_answer, items),
+        instructions=INSTRUCTIONS,
+        response_format=RESPONSE_FORMAT,
+        model=model,
+        max_input_tokens=max_input_tokens,
+        oversized_input_message="Instructions, question, and proposed answer exceed the model input budget.",
+    )
+
+
+def fit_evidence(
+    evidence: Sequence[EvidenceContext],
+    *,
+    format_input: Callable[[Sequence[EvidenceContext]], str],
+    instructions: str,
+    response_format: dict,
+    model: str | None = None,
+    max_input_tokens: int = RAG_SETTINGS.max_input_tokens,
+    oversized_input_message: str = "The question and instructions exceed the model input budget.",
+) -> tuple[EvidenceContext, ...]:
     """Fit evidence to the input budget, then use spare capacity to repair boundaries."""
     try:
         import tiktoken
@@ -105,13 +126,13 @@ def prepare_evidence(
         )
 
     # Allow room for the schema and request framing in addition to visible text.
-    overhead = count(INSTRUCTIONS) + count(json.dumps(RESPONSE_FORMAT)) + 64
+    overhead = count(instructions) + count(json.dumps(response_format)) + 64
 
     def fits(items: Sequence[EvidenceContext]) -> bool:
-        return overhead + count(_format_input(question, proposed_answer, items)) <= max_input_tokens
+        return overhead + count(format_input(items)) <= max_input_tokens
 
     if not fits(()):
-        raise ValueError("Instructions, question, and proposed answer exceed the model input budget.")
+        raise ValueError(oversized_input_message)
     selected = list(evidence)
     while selected and not fits(selected):
         selected.pop()
@@ -136,6 +157,17 @@ def prepare_evidence(
     return tuple(selected)
 
 
+def create_model_client():
+    from oqm_verifier.rag.openai_api_key_access import ensure_openai_api_key
+    if not ensure_openai_api_key():
+        raise RuntimeError("OpenAI API key is unavailable in the environment or macOS Keychain.")
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise RuntimeError("The OpenAI Python SDK is required to generate responses.") from exc
+    return OpenAI()
+
+
 def evaluate_answer_with_llm(
     question: str,
     proposed_answer: str,
@@ -154,15 +186,7 @@ def evaluate_answer_with_llm(
     selected_model = _resolved_model(model)
 
     if client is None:
-        from oqm_verifier.rag.openai_api_key_access import ensure_openai_api_key
-
-        if not ensure_openai_api_key():
-            raise RuntimeError("OpenAI API key is unavailable in the environment or macOS Keychain.")
-        try:
-            from openai import OpenAI
-        except ImportError as exc:
-            raise RuntimeError("The OpenAI Python SDK is required to generate responses.") from exc
-        client = OpenAI()
+        client = create_model_client()
 
     request_started = perf_counter()
     try:

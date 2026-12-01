@@ -97,13 +97,15 @@ def _source_truth_hashes() -> list[bytes]:
     return hashes
 
 
-def _active_ready_versions(database: Database) -> list[_SourceVersion]:
-    source_hashes = _source_truth_hashes()
-    if not source_hashes:
+def _active_ready_versions(
+    database: Database, *, database_only: bool = False
+) -> list[_SourceVersion]:
+    source_hashes = None if database_only else _source_truth_hashes()
+    if source_hashes == []:
         return []
 
     with database.session() as session:
-        rows = session.execute(
+        statement = (
             select(
                 Document.document_name,
                 Document.source_sha256,
@@ -115,11 +117,13 @@ def _active_ready_versions(database: Database) -> list[_SourceVersion]:
                 DocumentVersion.source_sha256 == Document.source_sha256,
             )
             .where(
-                Document.source_sha256.in_(source_hashes),
                 DocumentVersion.status == "READY",
                 DocumentVersion.is_active.is_(True),
             )
-        ).all()
+        )
+        if source_hashes is not None:
+            statement = statement.where(Document.source_sha256.in_(source_hashes))
+        rows = session.execute(statement).all()
         return [
             _SourceVersion(
                 document_name=document_name,
@@ -316,9 +320,11 @@ def retrieve_context(
     *,
     limit: int = RAG_SETTINGS.retrieval_limit,
     hybrid: bool = True,
+    document_names: Sequence[str] | None = None,
     candidate_limit: int = RAG_SETTINGS.retrieval_candidate_limit,
+    database_only: bool = False,
 ) -> list[EvidenceContext]:
-    """Retrieve from active READY versions represented in source_truth."""
+    """Retrieve from active READY versions within the requested scope."""
     question = question.strip()
     if not question:
         raise ValueError("Question must not be empty.")
@@ -328,7 +334,13 @@ def retrieve_context(
     if candidate_limit < 1:
         raise ValueError("Candidate limit must be at least 1.")
 
-    source_versions = _active_ready_versions(database)
+    source_versions = (
+        _active_ready_versions(database, database_only=True)
+        if database_only else _active_ready_versions(database)
+    )
+    if document_names is not None:
+        names = set(document_names)
+        source_versions = [version for version in source_versions if version.document_name in names]
     if not source_versions:
         return []
     versions_by_id = {

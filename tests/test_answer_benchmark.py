@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -80,3 +81,33 @@ def test_required_prompt_over_budget_stops_before_model_call(monkeypatch):
         )
 
     client.responses.create.assert_not_called()
+
+
+def test_quiz_generates_and_grades_against_the_same_passage(monkeypatch):
+    from oqm_verifier.rag import quiz
+
+    unrelated = replace(PASSAGE, evidence_id="e0", text="Unrelated introductory text")
+    retrieve = Mock(return_value=[unrelated, PASSAGE])
+    monkeypatch.setattr(quiz, "retrieve_context", retrieve)
+    generation = SimpleNamespace(
+        output_text=json.dumps({
+            "question": "What does the example provide?",
+            "sentence_id": "e1.1",
+        }),
+        usage=USAGE,
+    )
+    client = Mock()
+    client.responses.create.side_effect = [generation, response("e1")]
+    database = Mock()
+
+    turn = quiz.generate_question(database, "Example topic", document_names=["test.pdf"], client=client)
+    result = quiz.grade_question(turn, "It provides evidence.", client=client)
+
+    retrieve.assert_called_once_with(database, "Example topic", document_names=["test.pdf"])
+    calls = client.responses.create.call_args_list
+    assert "[e1.1] Example evidence" in calls[0].kwargs["input"]
+    assert turn.expected_answer == "Example evidence"
+    assert turn.question in calls[1].kwargs["input"]
+    assert "It provides evidence." in calls[1].kwargs["input"]
+    assert result.evidence == (turn.evidence,)
+    assert result.evaluation.evidence_ids == ("e1",)
