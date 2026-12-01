@@ -7,11 +7,11 @@ import json
 import logging
 import os
 from time import perf_counter
-from typing import Literal, Sequence
+from typing import Callable, Literal, Sequence
 
 from oqm_verifier.rag.RAG_retrieval import EvidenceContext
 from oqm_verifier.rag.rag_settings import RAG_SETTINGS
-from oqm_verifier.rag.request_metrics import log_response_metrics
+from oqm_verifier.rag.request_metrics import RequestMetrics, log_response_metrics
 
 
 INSTRUCTIONS = """Evaluate the proposed answer to the question using only the supplied
@@ -56,6 +56,7 @@ def evaluate_answer_with_llm(
     *,
     client=None,
     model: str | None = None,
+    on_request: Callable[[RequestMetrics], None] | None = None,
 ) -> AnswerEvaluation:
     """Assess a proposed answer and validate its structured evidence references."""
     if not question.strip() or not proposed_answer.strip():
@@ -115,13 +116,20 @@ def evaluate_answer_with_llm(
             selected_model,
             perf_counter() - request_started,
         )
+        if on_request is not None:
+            on_request(log_response_metrics(
+                logger, model=selected_model,
+                elapsed_seconds=perf_counter() - request_started, usage=None,
+            ))
         raise
-    log_response_metrics(
+    metrics = log_response_metrics(
         logger,
         model=selected_model,
         elapsed_seconds=perf_counter() - request_started,
-        usage=response.usage,
+        usage=getattr(response, "usage", None),
     )
+    if on_request is not None:
+        on_request(metrics)
     try:
         payload = json.loads(response.output_text)
     except (TypeError, json.JSONDecodeError) as exc:

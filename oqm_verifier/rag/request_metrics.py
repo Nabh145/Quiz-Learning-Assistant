@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 from typing import Any
 
@@ -48,36 +49,42 @@ def estimate_cost_usd(model: str, usage: Any) -> float | None:
     ) / 1_000_000
 
 
+@dataclass(frozen=True, slots=True)
+class RequestMetrics:
+    model: str
+    elapsed_seconds: float
+    uncached_input_tokens: int | None
+    cached_input_tokens: int | None
+    output_tokens: int | None
+    estimated_cost_usd: float | None
+
+
 def log_response_metrics(
     logger: logging.Logger,
     *,
     model: str,
     elapsed_seconds: float,
     usage: Any,
-) -> None:
-    """Log elapsed time, token counts, and estimated USD cost for one request."""
-    if usage is None:
-        logger.info(
-            "OpenAI request metrics: model=%s elapsed_seconds=%.3f "
-            "token_usage=unavailable estimated_cost_usd=unavailable",
-            model,
-            elapsed_seconds,
-        )
-        return
-
+) -> RequestMetrics:
+    """Log and return the measurements for one provider request."""
     input_tokens = getattr(usage, "input_tokens", None)
     output_tokens = getattr(usage, "output_tokens", None)
     input_details = getattr(usage, "input_tokens_details", None)
-    cached_tokens = getattr(input_details, "cached_tokens", 0) or 0
-    estimated_cost = estimate_cost_usd(model, usage)
-    cost_label = f"{estimated_cost:.9f}" if estimated_cost is not None else "unavailable"
-    logger.info(
-        "OpenAI request metrics: model=%s elapsed_seconds=%.3f input_tokens=%s "
-        "cached_input_tokens=%s output_tokens=%s estimated_cost_usd=%s",
-        model,
-        elapsed_seconds,
-        input_tokens,
-        cached_tokens,
-        output_tokens,
-        cost_label,
+    cached_tokens = getattr(input_details, "cached_tokens", None)
+    if not isinstance(input_tokens, int) or input_tokens < 0:
+        input_tokens = None
+    if not isinstance(output_tokens, int) or output_tokens < 0:
+        output_tokens = None
+    if input_tokens is None or not isinstance(cached_tokens, int) or not 0 <= cached_tokens <= input_tokens:
+        cached_tokens = None
+    uncached_tokens = input_tokens - cached_tokens if cached_tokens is not None else None
+    estimated_cost = (
+        estimate_cost_usd(model, usage)
+        if uncached_tokens is not None and output_tokens is not None
+        else None
     )
+    metrics = RequestMetrics(
+        model, elapsed_seconds, uncached_tokens, cached_tokens, output_tokens, estimated_cost
+    )
+    logger.info("OpenAI request metrics: %s", metrics)
+    return metrics
